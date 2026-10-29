@@ -35,6 +35,11 @@ enum Commands {
         #[command(subcommand)]
         action: AirplaneAction,
     },
+    #[command(name = "wired")]
+    Wired {
+        #[command(subcommand)]
+        action: WiredAction,
+    },
     #[command(name = "wifi")]
     Wifi {
         #[command(subcommand)]
@@ -86,6 +91,22 @@ enum WifiAction {
     Power {
         #[arg(value_enum)]
         state: PowerState,
+    },
+}
+
+#[derive(Subcommand)]
+enum WiredAction {
+    /// Get wired interface status
+    Status,
+    /// Bring a specific interface up
+    Up {
+        #[arg(value_name = "INTERFACE")]
+        interface: String,
+    },
+    /// Bring a specific interface down
+    Down {
+        #[arg(value_name = "INTERFACE")]
+        interface: String,
     },
 }
 
@@ -349,6 +370,25 @@ async fn main() -> ExitCode {
                         1
                     }
                 }
+            }
+        },
+        Commands::Wired { action } => match action {
+            WiredAction::Status => {
+                request_exit_code(Request::new("wired.status", serde_json::Value::Null)).await
+            }
+            WiredAction::Up { interface } => {
+                request_exit_code(Request::new(
+                    "wired.toggle",
+                    serde_json::json!({"interface": interface, "enabled": true}),
+                ))
+                .await
+            }
+            WiredAction::Down { interface } => {
+                request_exit_code(Request::new(
+                    "wired.toggle",
+                    serde_json::json!({"interface": interface, "enabled": false}),
+                ))
+                .await
             }
         },
         Commands::Wifi { action } => match action {
