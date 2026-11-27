@@ -4,6 +4,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
+    pub prefer_wired: PreferWiredConfig,
+    #[serde(default)]
     pub wired: WiredConfig,
     #[serde(default)]
     pub wireguard: WireguardConfig,
@@ -15,6 +17,20 @@ pub struct Config {
 pub struct WiredConfig {
     #[serde(default)]
     pub interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreferWiredConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PreferWiredConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -43,6 +59,10 @@ impl Default for OpenvpnConfig {
             config_dir: default_openvpn_dir(),
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_wireguard_dir() -> String {
