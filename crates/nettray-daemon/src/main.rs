@@ -47,6 +47,7 @@ async fn main() -> Result<(), DaemonError> {
     }
 
     log::info!("Nettray-daemon ready");
+    sd_notify_ready();
 
     loop {
         let (socket, _) = listener.accept().await?;
@@ -57,6 +58,45 @@ async fn main() -> Result<(), DaemonError> {
                 log::debug!("client connection ended: {error}");
             }
         });
+    }
+}
+
+/// Best-effort systemd readiness notification for `Type=notify`.
+///
+/// Sends `READY=1` over the socket systemd provides in `NOTIFY_SOCKET`
+/// (which may be an abstract socket, marked with a leading `@`). Without
+/// systemd the variable is unset and this is a no-op.
+fn sd_notify_ready() {
+    let Ok(notify_socket) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+
+    const READY: &[u8] = b"READY=1";
+    let datagram = match std::os::unix::net::UnixDatagram::unbound() {
+        Ok(datagram) => datagram,
+        Err(error) => {
+            log::debug!("sd_notify: could not create datagram socket: {error}");
+            return;
+        }
+    };
+
+    if let Some(abstract_name) = notify_socket.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::SocketAddr;
+
+            match SocketAddr::from_abstract_name(abstract_name) {
+                Ok(address) => {
+                    if let Err(error) = datagram.send_to_addr(READY, &address) {
+                        log::debug!("sd_notify: send failed: {error}");
+                    }
+                }
+                Err(error) => log::debug!("sd_notify: bad abstract name: {error}"),
+            }
+        }
+    } else if let Err(error) = datagram.send_to(READY, &notify_socket) {
+        log::debug!("sd_notify: send failed: {error}");
     }
 }
 
