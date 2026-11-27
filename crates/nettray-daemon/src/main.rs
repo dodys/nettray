@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 mod actions;
 mod backends;
+mod prefer_wired;
 mod socket;
 mod state;
 
@@ -23,6 +24,10 @@ async fn main() -> Result<(), DaemonError> {
     env_logger::init();
 
     let config = load_config()?;
+    log::info!(
+        "prefer_wired configured as enabled={}",
+        config.prefer_wired.enabled
+    );
 
     let listener = socket::get_listener()?;
     let mut daemon_state = DaemonState::new(&config).await?;

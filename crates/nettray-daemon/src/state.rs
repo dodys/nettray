@@ -4,7 +4,9 @@ use std::sync::Arc;
 use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateHub;
-use nettray_core::types::{AirplaneModeState, NettrayState, VpnState, WifiStatus, WiredState};
+use nettray_core::types::{
+    AirplaneModeState, NettrayState, VpnState, WifiState, WifiStatus, WiredState,
+};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use nettray_core::state::StateSnapshot;
@@ -15,6 +17,7 @@ use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
 use crate::backends::wired::WiredBackend;
 use crate::backends::wireguard::WireguardBackend;
+use crate::prefer_wired::{Action as PreferWiredAction, PreferWired, wired_routable};
 
 pub(crate) type SharedDaemonState = Arc<Mutex<DaemonState>>;
 
@@ -25,6 +28,7 @@ pub(crate) struct DaemonState {
     wifi: Box<dyn WifiBackend>,
     wired: WiredBackend,
     vpn: Box<dyn VpnBackend>,
+    prefer_wired: PreferWired,
 }
 
 impl DaemonState {
@@ -55,6 +59,7 @@ impl DaemonState {
             wifi: Box::new(wifi),
             wired,
             vpn: Box::new(vpn),
+            prefer_wired: PreferWired::new(config.prefer_wired.enabled),
         })
     }
 
@@ -64,7 +69,44 @@ impl DaemonState {
         self.refresh_wired().await?;
         self.refresh_vpns().await?;
         self.publish_state();
+        self.evaluate_prefer_wired().await;
         Ok(())
+    }
+
+    /// Runs the prefer-wired policy and carries out the resulting action.
+    ///
+    /// Wired and Wi-Fi monitors both call this after their refreshes; the
+    /// policy itself is a pure state machine (see `prefer_wired`).
+    async fn evaluate_prefer_wired(&mut self) {
+        let action = self.prefer_wired.evaluate(
+            wired_routable(&self.state.wired),
+            matches!(self.state.wifi, WifiState::Connected { .. }),
+            std::time::Instant::now(),
+        );
+
+        match action {
+            PreferWiredAction::None => {}
+            PreferWiredAction::DisconnectWifi => {
+                log::info!("prefer_wired: wired link is routable; disconnecting wifi");
+                match self.wifi.disconnect().await {
+                    Ok(status) => {
+                        self.apply_wifi_status(&status);
+                        self.publish_state();
+                    }
+                    Err(error) => log::warn!("prefer_wired wifi disconnect failed: {error}"),
+                }
+            }
+            PreferWiredAction::ReconnectWifi => {
+                log::info!("prefer_wired: wired link went away; reconnecting wifi");
+                match self.wifi.autoconnect().await {
+                    Ok(status) => {
+                        self.apply_wifi_status(&status);
+                        self.publish_state();
+                    }
+                    Err(error) => log::warn!("prefer_wired wifi reconnect failed: {error}"),
+                }
+            }
+        }
     }
 
     fn apply_wifi_status(&mut self, status: &WifiStatus) {
@@ -120,6 +162,7 @@ impl DaemonState {
                     Ok(_) => daemon.publish_state(),
                     Err(error) => log::warn!("wired refresh failed: {error}"),
                 }
+                daemon.evaluate_prefer_wired().await;
             }
         });
 
@@ -145,6 +188,7 @@ impl DaemonState {
                     Ok(_) => daemon.publish_state(),
                     Err(error) => log::warn!("wifi refresh failed: {error}"),
                 }
+                daemon.evaluate_prefer_wired().await;
             }
         });
 
