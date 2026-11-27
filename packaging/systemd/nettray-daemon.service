@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=nettray network daemon
+Documentation=https://github.com/dodys/nettray
+After=network-online.target iwd.service systemd-networkd.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/nettray-daemon
+User=root
+Group=wheel
+RuntimeDirectory=nettray
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+
+# The daemon listens on /run/nettray/nettray.sock (0660, root:wheel).
+# The socket permissions are the only authentication boundary: add the
+# desktop user to the wheel group, or relax the mode/ownership here.
+
+[Install]
+WantedBy=multi-user.target

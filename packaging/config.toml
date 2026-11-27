@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Default nettray configuration. Every value here is the daemon's built-in
+# default; a missing file behaves exactly the same.
+
+[prefer_wired]
+# When a wired link stays routable for 2 seconds, disconnect the active
+# Wi-Fi connection; when the wired link goes away, reconnect Wi-Fi.
+enabled = true
+
+[wired]
+# Optional exact allowlist. An empty list auto-detects physical wired
+# interfaces; nonempty lists may intentionally include virtual interfaces.
+interfaces = []
+
+[wireguard]
+config_dir = "/etc/wireguard"
+
+[openvpn]
+config_dir = "/etc/openvpn/client"

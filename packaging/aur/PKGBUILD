@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+# Maintainer: Eduardo Barretto <edusbarretto@gmail.com>
+pkgname=nettray
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Network status system tray (Wi-Fi, wired, VPN, airplane mode) with daemon, tray and CLI'
+url='https://github.com/dodys/nettray'
+arch=(x86_64)
+license=(MIT)
+depends=(gcc-libs glibc)
+makedepends=(cargo)
+optdepends=(
+  'iwd: Wi-Fi backend'
+  'systemd-networkd: wired backend'
+  'zenity: GTK passphrase dialog for the tray'
+  'kdialog: fallback passphrase dialog for the tray'
+)
+backup=('etc/nettray/config.toml')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+options=(!lto)
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target="$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  install -Dm755 target/release/nettray-daemon "$pkgdir/usr/bin/nettray-daemon"
+  install -Dm755 target/release/nettray-tray "$pkgdir/usr/bin/nettray-tray"
+  install -Dm755 target/release/nettray-cli "$pkgdir/usr/bin/nettray-cli"
+
+  install -Dm644 packaging/systemd/nettray-daemon.service \
+    "$pkgdir/usr/lib/systemd/system/nettray-daemon.service"
+
+  # Default configuration (all values commented out; the daemon falls back
+  # to the same defaults when the file is missing).
+  install -dm750 "$pkgdir/etc/nettray"
+  install -Dm644 packaging/config.toml "$pkgdir/etc/nettray/config.toml"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
