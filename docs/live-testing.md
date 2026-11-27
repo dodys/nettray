@@ -1,0 +1,181 @@
+# Live testing
+
+How to test nettray on real hardware. Unit tests cannot cover rfkill
+hardware, iwd, networkd or netlink, so every feature has a manual test plan
+here. Each step says what to do and what to expect.
+
+## Setup
+
+```bash
+cargo build --release --workspace
+
+# Kill ALL daemon instances first: the manual bind removes the socket file but
+# a stale listener keeps serving it, which causes confusing mixed state.
+sudo pkill nettray-daemon
+sudo NETTRAY_SOCK=/run/nettray/nettray.sock RUST_LOG=info ./target/release/nettray-daemon &
+
+# Let your desktop user reach the root-owned socket:
+sudo chgrp wheel /run/nettray/nettray.sock   # if your user is in wheel
+
+RUST_LOG=debug ./target/release/nettray-tray
+NETTRAY_SOCK=/run/nettray/nettray.sock ./target/release/nettray-cli state
+```
+
+The tray needs a session D-Bus and an SNI host (ironbar, Plasma, GNOME with
+AppIndicator).
+
+## Airplane mode
+
+1. `nettray-cli airplane status` matches the WLAN state in `rfkill list`.
+2. `airplane on`: every WLAN device is soft-blocked, Bluetooth is untouched,
+   and `/var/lib/nettray/state.json` is written.
+3. `airplane off`: only the WLAN devices nettray blocked are unblocked.
+4. External blocks survive: `rfkill block wlan`, then `airplane on`, then
+   `airplane off`. The device is still blocked afterwards (its snapshot
+   records `was_blocked_before: true`).
+5. Restart the daemon with airplane mode on: the block is re-applied. With
+   airplane mode off, the restart changes nothing.
+6. The tray's `Airplane mode` lever and the overlay icon follow every change.
+
+## Wired
+
+1. `wired status` lists tracked physical interfaces only: no bridges, bonds
+   or TUN/TAP devices.
+2. `wired up <iface>` / `wired down <iface>` flip the interface. Running the
+   same command twice is a no-op.
+3. Loopback and WLAN are rejected with a clear error ("loopback cannot be
+   toggled", "<iface> is a WLAN interface, not wired") and nothing changes.
+4. The tray's `Wired` lever turns online interfaces off, or brings every
+   tracked interface up when all are offline. An interface without carrier
+   stays offline after being brought up: `IFF_UP` toggles, carrier decides
+   the rest.
+
+## Wi-Fi
+
+1. Connect to an unknown PSK network: the daemon answers
+   `credential_required` and the CLI or tray prompts for the passphrase
+   without echoing it.
+2. Reconnect to a known network: no prompt.
+3. In the tray's network list, clicking a network connects; clicking the
+   connected one (`✓`) disconnects.
+4. Scanning from the submenu works while disconnected.
+5. `wifi autoconnect` (CLI only) joins the strongest known network in range.
+
+### Radio power
+
+1. `nettray-cli wifi power off`: `state` shows `wifi_powered: false`, the
+   network list empties and the tray's scan item is disabled.
+2. `wifi power on`: the radio comes back without using `iwctl`.
+3. `wifi power on` while already on is a no-op.
+4. While the radio is off, scan and connect fail with
+   `Error: Internal error: wifi radio is powered off`.
+
+## Tray icon
+
+1. The first icon after start is already correct: the tray fetches the state
+   before registering with the SNI host.
+2. The icon updates live on connect and disconnect, without opening the menu.
+3. The icon name is an absolute PNG path under `~/.cache/nettray/icons`.
+4. No state shows a question-mark fallback icon: check wired, wireless,
+   offline, airplane mode and daemon unreachable.
+5. With a wired interface online, the icon stays wired whatever Wi-Fi does
+   (power on, scan, connect).
+
+## Daemon reconnect
+
+1. Kill the daemon: within a second the tray shows the offline icon and
+   disables its controls.
+2. Start the daemon again: the tray resubscribes on its own (backoff from 1s
+   up to 10s).
+
+## WireGuard
+
+Prerequisite: a wg-quick profile at `/etc/wireguard/<name>.conf` (or set
+`[wireguard].config_dir`), then restart the daemon and the tray.
+
+1. `vpn status` lists the profile as down.
+2. `vpn up <name>`: the interface appears (`ip a show <name>`), peers and
+   routes are configured, and the tray lever flips to `On ──●`.
+3. `vpn up` twice: the second call is a no-op.
+4. `vpn down <name>`: the interface and its endpoint routes are removed.
+5. In the tray's `VPN` submenu, clicking the profile lever brings it up or
+   down, and the lever follows state changes made from the CLI.
+6. A profile with `AllowedIPs = 0.0.0.0/0` gets policy routing (fwmark
+   51820) and the default route goes through the tunnel.
+7. An invalid profile (bad key, missing `PrivateKey`) fails with a readable
+   `invalid_params` error and leaves no half-created interface.
+8. A profile with `DNS=` is applied through systemd-resolved:
+   `resolvectl query <host>` resolves through the tunnel's link.
+9. Restart the daemon with a tunnel up: `vpn status` still shows it up.
+10. Split tunnel (`AllowedIPs` not covering the endpoint): the endpoint
+    stays reachable.
+
+## Prefer wired
+
+1. With Wi-Fi connected, bring a wired link up (`wired up <iface>` or plug a
+   cable in). About 2s later the daemon logs `prefer_wired: wired link is
+   routable; disconnecting wifi` and Wi-Fi disconnects.
+2. Reconnect Wi-Fi by hand while wired stays up: the policy does not
+   disconnect it again.
+3. Unplug the cable (or `wired down <iface>`) after a policy disconnect: the
+   daemon logs `prefer_wired: wired link went away; reconnecting wifi` and
+   Wi-Fi reconnects.
+4. A wired flap that ends down within 2s leaves Wi-Fi connected. A flap that
+   ends up starts a new wired session, so Wi-Fi disconnects 2s after it
+   settles.
+5. With Wi-Fi already disconnected, wired coming up and going away does
+   nothing to Wi-Fi.
+6. With `[prefer_wired] enabled = false` (point `NETTRAY_CONFIG` at such a
+   config), Wi-Fi stays connected through all of the above.
+7. Every transition shows up as a `state_changed` event, and the tray follows.
+
+## OpenVPN
+
+Prerequisites:
+
+- A profile at `/etc/openvpn/client/<name>.conf` or `.ovpn` (or set
+  `[openvpn].config_dir`), then restart the daemon and the tray.
+- Wi-Fi needs L3 addressing (a networkd `.network` file for the wlan
+  interface, see the install guide). Without it Wi-Fi is IPv6-only and the
+  tunnel's routes point nowhere.
+
+The daemon writes openvpn's output to `/run/nettray/openvpn/<name>.log`.
+
+1. `vpn status` lists the profile as down.
+2. Certificate-only profile: `vpn up <name>` connects.
+3. Auth profile: `vpn up <name> --auth-stdin` connects (`tun0`, routes,
+   `Initialization Sequence Completed` in the log) and the tray lever flips
+   to `On ──●`.
+4. Auth profile without credentials (`vpn up <name>`): the daemon answers
+   `credential_required`; the CLI prompts, and the tray shows a dialog.
+5. Credentials never appear in the process arguments: check
+   `pgrep -a openvpn`.
+6. `vpn down <name>`: openvpn exits and the lever goes back to `Off ○──`.
+7. `vpn up` while running returns the current state without prompting;
+   `vpn down` while not running is a no-op.
+8. Restart the daemon with a tunnel up: the running openvpn process is
+   adopted and the lever shows `On ──●`. If a process ignores SIGTERM, the
+   log names its pid so it can be killed by hand.
+
+## AUR package
+
+Build the package from a local tarball (the GitHub-URL source needs a
+public repo and a `v<version>` tag):
+
+```bash
+mkdir -p /tmp/nettray-aur && cd /tmp/nettray-aur
+cp <repo>/packaging/aur/{PKGBUILD,nettray.install} .
+cp <repo>/packaging/config.toml .
+git -C <repo> archive --format=tar.gz --prefix='nettray-0.1.0/' \
+  -o /tmp/nettray-aur/nettray-0.1.0.tar.gz main
+# In PKGBUILD: source=("nettray-0.1.0.tar.gz")
+makepkg -f
+sudo pacman -U nettray-0.1.0-1-x86_64.pkg.tar.zst
+```
+
+1. The binaries, the systemd unit, `/etc/nettray/config.toml` and the
+   license are installed, and the install script prints its notes.
+2. The installed `nettray-daemon.service` starts and serves the socket.
+3. `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
+   removes it). `/var/lib/nettray/state.json` is created at runtime and is
+   not owned by the package.
