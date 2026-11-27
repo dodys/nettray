@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Pins the toolchain for local development, CI, and packaging so all three
+# compile and test against the same Rust version.
+[toolchain]
+channel = "1.100.0"
