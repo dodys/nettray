@@ -23,7 +23,6 @@ use crate::tray::{Action, TrayState};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
-const AUTOCONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// vpn.up waits for the openvpn management handshake (up to 15s); vpn.down
 /// grants SIGTERM a 5s grace. One generous timeout covers both.
@@ -251,19 +250,6 @@ async fn action_worker(
                 {
                     Ok(_) => log::info!("wifi disconnect ok"),
                     Err(error) => log::warn!("wifi disconnect failed: {error}"),
-                }
-            }
-            Action::Autoconnect => {
-                log::info!("tray action: wifi autoconnect");
-                match client
-                    .request(
-                        Request::new("wifi.autoconnect", Value::Null),
-                        AUTOCONNECT_TIMEOUT,
-                    )
-                    .await
-                {
-                    Ok(_) => log::info!("wifi autoconnect ok"),
-                    Err(error) => log::warn!("wifi autoconnect failed: {error}"),
                 }
             }
             Action::Connect(ssid) => {

@@ -15,8 +15,6 @@ pub enum Action {
     Scan,
     Connect(String),
     Disconnect,
-    /// Connects like iwd autoconnect would (scan + join a known network).
-    Autoconnect,
     Wired {
         interfaces: Vec<String>,
         enabled: bool,
@@ -61,15 +59,37 @@ impl TrayState {
     }
 
     fn network_item(&self, network: &WifiNetwork) -> MenuItem<Self> {
-        self.action_item(
-            &view::network_label(network),
-            !network.connected,
-            Action::Connect(network.ssid.clone()),
-        )
+        if network.connected {
+            // The connected network is the disconnect control.
+            self.action_item(
+                &view::network_label(network),
+                self.daemon_connected,
+                Action::Disconnect,
+            )
+        } else {
+            self.action_item(
+                &view::network_label(network),
+                !network.connected,
+                Action::Connect(network.ssid.clone()),
+            )
+        }
     }
 
-    /// "Wi-Fi networks" is the single entry point: its first item scans,
-    /// the rest are the last known scan results.
+    /// Non-clickable informational line (e.g. `Wi-Fi: radio off`).
+    fn info_item(&self, label: &str) -> MenuItem<Self> {
+        StandardItem {
+            label: label.to_string(),
+            enabled: false,
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// "Wi-Fi networks" is the single Wi-Fi row, and the list itself is the
+    /// control: its first item scans, and the connected network item —
+    /// marked with `✓` — disconnects when clicked. No lever row: absence of
+    /// `✓` means not connected, and a disabled info line explains special
+    /// states (radio off).
     fn wifi_submenu(&self) -> MenuItem<Self> {
         let state = self.state();
         let scan_enabled = self.daemon_connected
@@ -77,6 +97,9 @@ impl TrayState {
             && !matches!(state.wifi, WifiState::Scanning);
 
         let mut submenu = vec![self.action_item("Scan for networks…", scan_enabled, Action::Scan)];
+        if !state.wifi_powered {
+            submenu.push(self.info_item("Wi-Fi: radio off"));
+        }
         submenu.extend(
             view::sorted_networks(&state.wifi_networks)
                 .iter()
@@ -90,26 +113,6 @@ impl TrayState {
             ..Default::default()
         }
         .into()
-    }
-
-    /// Wi-Fi connect/disconnect lever: `On` = connected to a network,
-    /// `Off` = not connected.
-    ///
-    /// Flipping it on connects (`wifi.autoconnect`: the daemon powers the
-    /// radio on if needed, scans, and joins the strongest known network).
-    /// Flipping it off disconnects from the network. All radio-state
-    /// reasoning lives in the daemon; the lever sends one verb per click.
-    fn wifi_lever(&self) -> MenuItem<Self> {
-        let connected = matches!(self.state().wifi, WifiState::Connected { .. });
-        self.action_item(
-            &view::lever_label("Wi-Fi", connected),
-            self.daemon_connected,
-            if connected {
-                Action::Disconnect
-            } else {
-                Action::Autoconnect
-            },
-        )
     }
 
     /// One aggregate wired lever: flipping it off turns every online
@@ -195,7 +198,6 @@ impl TrayState {
     fn build_menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             self.wifi_submenu(),
-            self.wifi_lever(),
             self.wired_lever(),
             self.vpn_submenu(),
             self.airplane_lever(),
@@ -410,7 +412,6 @@ mod tests {
             labels(&tray.build_menu()),
             [
                 "Wi-Fi networkssubmenu",
-                "Wi-Fi: Off ○──",
                 "Wired: On  ──●",
                 "VPNsubmenu",
                 "Airplane mode: Off ○──",
@@ -433,9 +434,9 @@ mod tests {
             })
             .collect();
 
-        // Submenu, Wi-Fi lever, Wired lever, VPN submenu, Airplane lever —
-        // all disabled (the VPN submenu has no profiles); Quit stays enabled.
-        assert_eq!(enabled_flags, [false, false, false, false, false, true]);
+        // Wi-Fi submenu, Wired lever, VPN submenu, Airplane lever — all
+        // disabled (the VPN submenu has no profiles); Quit stays enabled.
+        assert_eq!(enabled_flags, [false, false, false, false, true]);
     }
 
     #[test]
@@ -473,15 +474,16 @@ mod tests {
     }
 
     #[test]
-    fn connected_network_is_listed_and_disabled() {
+    fn connected_network_disconnects_when_clicked() {
         let network = wifi_network("home", 90, true);
-        let (mut tray, _actions) = test_tray(vec![network], None, true);
+        let (mut tray, mut actions) = test_tray(vec![network], None, true);
         tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
             ssid: "home".to_string(),
             portal: PortalState::None,
             signal: 90,
         };
 
+        // The ✓ item is enabled and is the disconnect control.
         let results = wifi_submenu(tray.build_menu())
             .into_iter()
             .filter_map(|item| match item {
@@ -491,7 +493,11 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(results, vec![("✓ ▂▄▆█ home".to_string(), false)]);
+        assert_eq!(results, vec![("✓ ▂▄▆█ home".to_string(), true)]);
+
+        let mut target = tray.clone_state();
+        click(tray.build_menu(), "✓ ▂▄▆█ home", &mut target);
+        assert!(matches!(actions.try_recv(), Ok(Action::Disconnect)));
     }
 
     #[test]
@@ -510,28 +516,41 @@ mod tests {
     }
 
     #[test]
-    fn wifi_lever_flips_the_connection() {
-        // Connected → click disconnects from the network.
-        let (mut tray, mut actions) = test_tray(Vec::new(), None, true);
-        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
-            ssid: "home".to_string(),
-            portal: PortalState::None,
-            signal: 90,
-        };
-        let mut target = tray.clone_state();
-        click(tray.build_menu(), "Wi-Fi: On  ──●", &mut target);
-        assert!(matches!(actions.try_recv(), Ok(Action::Disconnect)));
+    fn radio_off_shows_an_info_line_and_disables_the_scan() {
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, Vec::new(), false, true);
 
-        // Disconnected → click autoconnects, whatever the radio state.
-        let (tray, mut actions) = test_tray(Vec::new(), None, true);
-        let mut target = test_tray(Vec::new(), None, true).0;
-        click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
-        assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
+        let submenu_labels = labels(&wifi_submenu(tray.build_menu()));
+        assert_eq!(submenu_labels, ["Scan for networks…", "Wi-Fi: radio off"]);
 
-        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, Vec::new(), false, true);
-        let mut target = test_tray_with_power(Vec::new(), None, Vec::new(), false, true).0;
-        click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
-        assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
+        let scan_enabled = wifi_submenu(tray.build_menu())
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Scan for networks…" => {
+                    Some(item.enabled)
+                }
+                _ => None,
+            })
+            .expect("scan item");
+        let info = wifi_submenu(tray.build_menu())
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Wi-Fi: radio off" => Some(item.enabled),
+                _ => None,
+            })
+            .expect("info item");
+        assert!(!scan_enabled, "scan is pointless with the radio off");
+        assert!(!info, "the radio-off line is informational only");
+    }
+
+    #[test]
+    fn clicking_a_network_connects() {
+        let (tray, mut actions) = test_tray(vec![wifi_network("home", 90, false)], None, true);
+        let mut target = test_tray(vec![wifi_network("home", 90, false)], None, true).0;
+        click(tray.build_menu(), "▂▄▆█ home", &mut target);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Connect(ssid)) if ssid == "home"
+        ));
     }
 
     #[test]
