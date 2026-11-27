@@ -5,6 +5,9 @@ mod prefer_wired;
 mod socket;
 mod state;
 
+#[cfg(test)]
+mod integration_tests;
+
 use std::sync::Arc;
 
 use nettray_core::Config;

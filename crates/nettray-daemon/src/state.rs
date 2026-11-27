@@ -63,6 +63,27 @@ impl DaemonState {
         })
     }
 
+    /// Builds a daemon around injected backends — the fake-backend
+    /// integration harness.
+    #[cfg(test)]
+    pub(crate) fn with_backends(
+        wifi: Box<dyn WifiBackend>,
+        wired: Box<dyn WiredControl>,
+        vpn: Box<dyn VpnBackend>,
+        airplane: Box<dyn AirplaneControl>,
+        prefer_wired: PreferWired,
+    ) -> Self {
+        Self {
+            state: NettrayState::default(),
+            events: StateHub::new(NettrayState::default()),
+            wifi,
+            wired,
+            vpn,
+            airplane,
+            prefer_wired,
+        }
+    }
+
     pub(crate) async fn refresh_state(&mut self) -> Result<(), std::io::Error> {
         self.refresh_wifi().await?;
         self.refresh_airplane().await?;

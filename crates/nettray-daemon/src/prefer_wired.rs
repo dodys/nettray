@@ -44,6 +44,18 @@ impl PreferWired {
         }
     }
 
+    /// Same policy with a custom debounce window (integration tests).
+    #[cfg(test)]
+    pub(crate) fn with_debounce(enabled: bool, debounce: Duration) -> Self {
+        Self {
+            enabled,
+            debounce,
+            session_active: false,
+            candidate_since: None,
+            disconnected_this_session: false,
+        }
+    }
+
     /// Feeds one wired + Wi-Fi observation into the policy.
     pub(crate) fn evaluate(
         &mut self,
