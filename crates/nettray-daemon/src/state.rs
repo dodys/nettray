@@ -11,11 +11,11 @@ use tokio::sync::{Mutex, mpsc, watch};
 
 use nettray_core::state::StateSnapshot;
 
-use crate::actions::airplane::AirplaneMode;
+use crate::actions::airplane::{AirplaneControl, AirplaneMode};
 use crate::backends::openvpn::OpenvpnBackend;
 use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
-use crate::backends::wired::WiredBackend;
+use crate::backends::wired::{WiredBackend, WiredControl};
 use crate::backends::wireguard::WireguardBackend;
 use crate::prefer_wired::{Action as PreferWiredAction, PreferWired, wired_routable};
 
@@ -24,9 +24,9 @@ pub(crate) type SharedDaemonState = Arc<Mutex<DaemonState>>;
 pub(crate) struct DaemonState {
     state: NettrayState,
     events: StateHub,
-    airplane: AirplaneMode,
+    airplane: Box<dyn AirplaneControl>,
     wifi: Box<dyn WifiBackend>,
-    wired: WiredBackend,
+    wired: Box<dyn WiredControl>,
     vpn: Box<dyn VpnBackend>,
     prefer_wired: PreferWired,
 }
@@ -55,9 +55,9 @@ impl DaemonState {
         Ok(Self {
             events: StateHub::new(state.clone()),
             state,
-            airplane,
+            airplane: Box::new(airplane),
             wifi: Box::new(wifi),
-            wired,
+            wired: Box::new(wired),
             vpn: Box::new(vpn),
             prefer_wired: PreferWired::new(config.prefer_wired.enabled),
         })
@@ -128,7 +128,7 @@ impl DaemonState {
     }
 
     pub(crate) async fn refresh_wired(&mut self) -> Result<WiredState, std::io::Error> {
-        let wired = self.wired.get_state_async().await?;
+        let wired = self.wired.get_state().await?;
         self.state.wired = wired.clone();
         Ok(wired)
     }

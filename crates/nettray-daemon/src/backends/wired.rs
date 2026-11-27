@@ -48,6 +48,30 @@ pub struct WiredBackend {
     interfaces: Vec<String>,
 }
 
+/// Wired control surface, so the daemon can be built with fake
+/// implementations in tests (see `integration_tests`).
+#[async_trait::async_trait]
+pub trait WiredControl: Send + Sync {
+    async fn get_state(&self) -> io::Result<WiredState>;
+    async fn toggle_interface(&self, name: &str, enabled: bool) -> io::Result<()>;
+    async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl WiredControl for WiredBackend {
+    async fn get_state(&self) -> io::Result<WiredState> {
+        WiredBackend::get_state_async(self).await
+    }
+
+    async fn toggle_interface(&self, name: &str, enabled: bool) -> io::Result<()> {
+        WiredBackend::toggle_interface(self, name, enabled).await
+    }
+
+    async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()> {
+        WiredBackend::spawn_property_monitor(self, events).await
+    }
+}
+
 impl WiredBackend {
     pub async fn new(wired: &WiredConfig) -> io::Result<Self> {
         let connection = Connection::system()

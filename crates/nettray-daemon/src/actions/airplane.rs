@@ -33,6 +33,33 @@ pub struct AirplaneMode {
     state_path: PathBuf,
 }
 
+/// Airplane-mode control surface, so the daemon can be built with fake
+/// implementations in tests (see `integration_tests`).
+pub trait AirplaneControl: Send {
+    fn status(&self) -> Result<AirplaneModeState, io::Error>;
+    fn on(&self) -> Result<(), io::Error>;
+    fn off(&self) -> Result<(), io::Error>;
+    fn toggle(&self) -> Result<(), io::Error>;
+}
+
+impl AirplaneControl for AirplaneMode {
+    fn status(&self) -> Result<AirplaneModeState, io::Error> {
+        AirplaneMode::status(self)
+    }
+
+    fn on(&self) -> Result<(), io::Error> {
+        AirplaneMode::on(self)
+    }
+
+    fn off(&self) -> Result<(), io::Error> {
+        AirplaneMode::off(self)
+    }
+
+    fn toggle(&self) -> Result<(), io::Error> {
+        AirplaneMode::toggle(self)
+    }
+}
+
 impl AirplaneMode {
     pub fn new() -> Result<Self, io::Error> {
         let rfkill = RfkillClient::new()?;
