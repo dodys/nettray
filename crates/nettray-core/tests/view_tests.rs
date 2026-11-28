@@ -81,6 +81,39 @@ fn wired_connectivity_beats_the_airplane_overlay_for_the_base_icon() {
     assert_eq!(overlay_glyph(&state), Some(Glyph::Airplane));
 }
 
+#[test]
+fn wired_online_beats_every_wifi_state() {
+    // The wired link is the active path even while the radio scans,
+    // connects, or is connected (prefer_wired disabled).
+    let mut state = NettrayState::default();
+    state.wired.interfaces.push(WiredInterface {
+        index: 2,
+        name: "eth0".to_string(),
+        operational_state: "routable".to_string(),
+        carrier_state: "carrier".to_string(),
+        online_state: "online".to_string(),
+        administrative_state: "configured".to_string(),
+        online: true,
+    });
+
+    state.wifi = WifiState::Scanning;
+    assert_eq!(icon_name(&state, true), "nettray-wired");
+
+    state.wifi = WifiState::Connecting;
+    assert_eq!(icon_name(&state, true), "nettray-wired");
+
+    state.wifi = WifiState::Connected {
+        ssid: "home".to_string(),
+        portal: PortalState::None,
+        signal: 90,
+    };
+    assert_eq!(icon_name(&state, true), "nettray-wired");
+    assert!(wired_online(&state.wired));
+
+    // With the wired link gone, the same Wi-Fi states show wireless.
+    state.wired.interfaces.clear();
+    assert_eq!(icon_name(&state, true), "nettray-wireless");
+}
 
 #[test]
 fn a_disconnected_daemon_shows_the_offline_icon() {

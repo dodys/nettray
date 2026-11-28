@@ -18,24 +18,25 @@ pub enum Glyph {
 
 /// Classifies the aggregate state into the base icon glyph to render.
 ///
-/// The base icon reflects actual connectivity only; airplane mode is an
-/// overlay (see [`overlay_glyph`]), because a wired link keeps working while
-/// radios are blocked.
+/// The base icon reflects actual connectivity, in priority order: wired
+/// online > wireless (connected *or* in-flight, since that is radio
+/// activity, not connectivity) > offline. Airplane mode is an overlay (see
+/// [`overlay_glyph`]), because a wired link keeps working while radios are
+/// blocked.
 pub fn glyph(state: &NettrayState, daemon_connected: bool) -> Glyph {
     if !daemon_connected {
         return Glyph::Offline;
+    }
+    if wired_online(&state.wired) {
+        // The wired link is the active path even while the Wi-Fi radio
+        // scans, connects, or is connected (e.g. prefer_wired disabled).
+        return Glyph::Wired;
     }
     match &state.wifi {
         WifiState::Connected { .. } | WifiState::Scanning | WifiState::Connecting => {
             Glyph::Wireless
         }
-        WifiState::Disconnected => {
-            if wired_online(&state.wired) {
-                Glyph::Wired
-            } else {
-                Glyph::Offline
-            }
-        }
+        WifiState::Disconnected => Glyph::Offline,
     }
 }
 
