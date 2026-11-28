@@ -622,10 +622,12 @@ fn render_daemon_status(result: &serde_json::Value) -> String {
 }
 
 fn render_state(result: &serde_json::Value) -> String {
-    let Ok(state) = serde_json::from_value::<nettray_core::types::NettrayState>(result.clone())
+    // `state.get` returns a StateSnapshot envelope {revision, state}.
+    let Ok(snapshot) = serde_json::from_value::<nettray_core::state::StateSnapshot>(result.clone())
     else {
         return fallback_json(result);
     };
+    let state = snapshot.state;
 
     let mut lines = vec![nettray_core::view::wifi_status_label(
         &state.wifi,
@@ -830,7 +832,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let result = serde_json::to_value(&state).expect("serialize state");
+        let snapshot = nettray_core::state::StateSnapshot { revision: 7, state };
+        let result = serde_json::to_value(&snapshot).expect("serialize snapshot");
 
         assert_eq!(
             render_state(&result),
@@ -840,8 +843,11 @@ mod tests {
 
     #[test]
     fn empty_state_sections_have_explicit_lines() {
-        let result = serde_json::to_value(nettray_core::types::NettrayState::default())
-            .expect("serialize state");
+        let snapshot = nettray_core::state::StateSnapshot {
+            revision: 1,
+            state: nettray_core::types::NettrayState::default(),
+        };
+        let result = serde_json::to_value(&snapshot).expect("serialize snapshot");
         assert_eq!(
             render_state(&result),
             "Wi-Fi: disconnected\nWired: no tracked interfaces\nVPN: no profiles\nAirplane mode: off"
