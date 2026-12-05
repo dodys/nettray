@@ -153,7 +153,7 @@ enum CliError {
     CredentialRequired,
     #[error("Unsupported network security")]
     UnsupportedSecurity,
-    #[error("Internal error")]
+    #[error("Internal error: {0}")]
     InternalError(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
