@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
+pub mod config;
 pub mod framing;
 pub mod ipc;
 pub mod rfkill;
 pub mod state;
 pub mod types;
 
+pub use config::Config;
 pub use framing::IpcFramed;
 pub use ipc::{ErrorCode, Event, Request, Response};
 pub use rfkill::{RfkillClient, RfkillType};
