@@ -1,1 +1,141 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # nettray
+
+A Linux network status system tray — Wi-Fi, wired, VPN, and airplane mode —
+built as three small pieces:
+
+- **`nettray-daemon`** — a system service that owns *all* backends: iwd
+  (Wi-Fi), systemd-networkd + rtnetlink (wired), WireGuard and OpenVPN
+  (VPN), and rfkill (airplane mode).
+- **`nettray-tray`** — a systray app (StatusNotifierItem) that renders the
+  daemon's state and sends actions back.
+- **`nettray-cli`** — a scripting-friendly CLI that talks to the same
+  daemon.
+
+Tray and CLI never touch iwd, networkd, netlink, or rfkill directly. They
+speak versioned JSON over a Unix socket at `/run/nettray/nettray.sock`
+(`0660 root:wheel` — the socket permissions are the only authentication
+boundary). The protocol is documented in [`docs/ipc.md`](docs/ipc.md).
+
+```
+nettray-tray ─┐
+              ├─ JSON over UDS ─► nettray-daemon ─► iwd / networkd /
+nettray-cli  ─┘                                   rtnetlink / rfkill /
+                                                  wireguard / openvpn
+```
+
+## Features
+
+- **Wi-Fi** — scan, connect (secure prompts, no secrets on the command
+  line), autoconnect, radio power, live state and signal strength.
+- **Wired** — per-interface state from networkd, targeted `IFF_UP` toggling
+  via rtnetlink; physical interfaces only unless explicitly configured.
+- **Prefer wired** — when a wired link stays routable, Wi-Fi disconnects
+  (debounced); when the wired link disappears, Wi-Fi autoconnects again.
+- **VPN** — WireGuard (wg-quick profiles) and OpenVPN (management-socket
+  control) profiles as tray levers and CLI verbs.
+- **Airplane mode** — WLAN-only rfkill soft-blocks with per-device
+  snapshots, persistence, and daemon-start restore.
+- **State events** — revisioned snapshots; clients subscribe and always
+  render the daemon's current truth.
+
+Not implemented: captive portal detection (the current stable iwd D-Bus API
+does not expose portal state or a portal URL).
+
+## What nettray does *not* do
+
+- **No `.network` files.** nettray never writes networkd configuration. For
+  interfaces you manage yourself, set `ActivationPolicy=manual` in your
+  `.network` file so networkd keeps its hands off them; nettray only flips
+  `IFF_UP` for interfaces you explicitly target.
+- **No DNS management.** nettray assumes `systemd-resolved` is doing its
+  thing and never touches `resolv.conf`.
+
+## Quick start
+
+```bash
+# daemon (root: rfkill, netlink, system D-Bus)
+sudo systemctl enable --now nettray-daemon.service
+
+# tray (in your desktop session)
+nettray-tray &
+
+# cli
+nettray state
+nettray wifi scan
+```
+
+See [`docs/install.md`](docs/install.md) for packages, socket permissions,
+and configuration.
+
+## CLI
+
+Output is human-readable by default; `--json` gives scripts the raw daemon
+payload.
+
+```console
+$ nettray state
+Wi-Fi: connected to home ▂▄▆█ (90%)
+Wired eth0: online (routable)
+VPN office: up
+Airplane mode: off
+
+$ nettray wifi scan
+▂▄▆█ best  (psk, known)  90%
+▂▄▄  guest  (open)        40%
+
+$ nettray vpn up office
+VPN office up
+```
+
+Exit codes: `0` ok, `1` operation failed, `2` daemon unreachable, `3` bad
+arguments. Credentials are never accepted as command-line arguments:
+interactive prompts hide input, and `--passphrase-stdin` /
+`--auth-stdin` read from stdin for scripts.
+
+## Tray
+
+A fixed menu (stable item order — some SNI hosts mis-render structural menu
+updates): a `Wi-Fi networks` submenu (scan + results with signal bars), a
+connect/disconnect Wi-Fi lever, a wired lever, per-profile VPN levers, an
+airplane mode lever, and quit. The icon follows pure connectivity (wired >
+wireless > offline) with airplane mode as an overlay; rendering uses an
+embedded icon theme, so no system icon theme dependency.
+
+## Configuration
+
+`/etc/nettray/config.toml` (override with `NETTRAY_CONFIG`; a missing file
+uses defaults):
+
+```toml
+[prefer_wired]
+enabled = true
+
+[wired]
+interfaces = []        # optional exact allowlist
+
+[wireguard]
+config_dir = "/etc/nettray/wireguard"
+
+[openvpn]
+config_dir = "/etc/nettray/openvpn"
+```
+
+## Development
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+CI runs the same three commands with the toolchain pinned in
+`rust-toolchain.toml`. Unit and integration tests require no root, rfkill
+hardware, iwd, or a running networkd; on-hardware test plans live in
+[`docs/live-testing.md`](docs/live-testing.md). See
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for the test, IPC and commit conventions.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
