@@ -29,12 +29,64 @@ enum Commands {
     /// Get current state
     #[command(name = "state")]
     State,
+    /// Control airplane mode
+    #[command(name = "airplane")]
+    Airplane {
+        #[command(subcommand)]
+        action: AirplaneAction,
+    },
+    #[command(name = "wifi")]
+    Wifi {
+        #[command(subcommand)]
+        action: WifiAction,
+    },
 }
 
 #[derive(Subcommand)]
 enum DaemonAction {
     /// Get daemon status
     Status,
+}
+
+#[derive(Subcommand)]
+enum AirplaneAction {
+    /// Turn airplane mode on
+    On,
+    /// Turn airplane mode off
+    Off,
+    /// Toggle aiplane mode
+    Toggle,
+    /// Get airplane mode status
+    Status,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone)]
+enum PowerState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand)]
+enum WifiAction {
+    /// Scan for Wi-Fi networks and return their current status
+    Scan,
+    /// Connect to a Wi-Fi network
+    Connect {
+        ssid: String,
+        #[arg(long)]
+        passphrase_stdin: bool,
+        #[arg(long, default_value_t = 30)]
+        wait: u64,
+    },
+    /// Disconnect from the current Wi-Fi network
+    Disconnect,
+    /// Scan and join the strongest known network in range
+    Autoconnect,
+    /// Power the Wi-Fi radio on or off
+    Power {
+        #[arg(value_enum)]
+        state: PowerState,
+    },
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -47,6 +99,10 @@ enum CliError {
     MethodNotFound,
     #[error("Invalid parameters")]
     InvalidParams,
+    #[error("Credential required")]
+    CredentialRequired,
+    #[error("Unsupported network security")]
+    UnsupportedSecurity,
     #[error("Internal error")]
     InternalError(String),
     #[error("IO error: {0}")]
@@ -68,12 +124,21 @@ impl CliError {
             ErrorCode::VersionMismatch => CliError::VersionMismatch,
             ErrorCode::MethodNotFound => CliError::MethodNotFound,
             ErrorCode::InvalidParams => CliError::InvalidParams,
+            ErrorCode::CredentialRequired => CliError::CredentialRequired,
+            ErrorCode::UnsupportedSecurity => CliError::UnsupportedSecurity,
             _ => CliError::InternalError(err.message.clone()),
         }
     }
 }
 
 async fn send_request(request: Request) -> Result<Response, CliError> {
+    send_request_with_timeout(request, Duration::from_secs(5)).await
+}
+
+async fn send_request_with_timeout(
+    request: Request,
+    response_timeout: Duration,
+) -> Result<Response, CliError> {
     let socket_path =
         std::env::var("NETTRAY_SOCK").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
 
@@ -82,10 +147,14 @@ async fn send_request(request: Request) -> Result<Response, CliError> {
         .map_err(|_| CliError::Timeout)?
         .map_err(|_| CliError::DaemonUnreachable)?;
 
-    exchange(stream, &request).await
+    exchange(stream, &request, response_timeout).await
 }
 
-async fn exchange<S>(stream: S, request: &Request) -> Result<Response, CliError>
+async fn exchange<S>(
+    stream: S,
+    request: &Request,
+    response_timeout: Duration,
+) -> Result<Response, CliError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -100,7 +169,7 @@ where
     .map_err(|_| CliError::Timeout)?
     .map_err(CliError::Io)?;
 
-    let response_frame = timeout(Duration::from_secs(5), transport.read_frame())
+    let response_frame = timeout(response_timeout, transport.read_frame())
         .await
         .map_err(|_| CliError::Timeout)?
         .map_err(CliError::Io)?
@@ -154,7 +223,7 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-        }
+        },
         Commands::State => {
             let request = Request::new("state.get", serde_json::Value::Null);
             match send_request(request).await {
@@ -180,9 +249,250 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Commands::Airplane { action } => match action {
+            AirplaneAction::On => {
+                let request = Request::new("airplane.on", serde_json::Value::Null);
+                match send_request(request).await {
+                    Ok(response) => {
+                        if let Some(result) = response.result {
+                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            0
+                        } else if let Some(error) = response.error {
+                            eprintln!("Error: {} - {}", error.code, error.message);
+                            1
+                        } else {
+                            eprintln!("Unknown response");
+                            1
+                        }
+                    }
+                    Err(CliError::DaemonUnreachable) => {
+                        eprintln!("Error: Daemon unreachable");
+                        2
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        1
+                    }
+                }
+            }
+            AirplaneAction::Off => {
+                let request = Request::new("airplane.off", serde_json::Value::Null);
+                match send_request(request).await {
+                    Ok(response) => {
+                        if let Some(result) = response.result {
+                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            0
+                        } else if let Some(error) = response.error {
+                            eprintln!("Error: {} - {}", error.code, error.message);
+                            1
+                        } else {
+                            eprintln!("Unkown response");
+                            1
+                        }
+                    }
+                    Err(CliError::DaemonUnreachable) => {
+                        eprintln!("Error: Daemon unreachable");
+                        2
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        1
+                    }
+                }
+            }
+            AirplaneAction::Toggle => {
+                let request = Request::new("airplane.toggle", serde_json::Value::Null);
+                match send_request(request).await {
+                    Ok(response) => {
+                        if let Some(result) = response.result {
+                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            0
+                        } else if let Some(error) = response.error {
+                            eprintln!("Error: {} - {}", error.code, error.message);
+                            1
+                        } else {
+                            eprintln!("Unkown response");
+                            1
+                        }
+                    }
+                    Err(CliError::DaemonUnreachable) => {
+                        eprintln!("Error: Daemon unreachable");
+                        2
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        1
+                    }
+                }
+            }
+            AirplaneAction::Status => {
+                let request = Request::new("airplane.status", serde_json::Value::Null);
+                match send_request(request).await {
+                    Ok(response) => {
+                        if let Some(result) = response.result {
+                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                            0
+                        } else if let Some(error) = response.error {
+                            eprintln!("Error: {} - {}", error.code, error.message);
+                            1
+                        } else {
+                            eprintln!("Unknown response");
+                            1
+                        }
+                    }
+                    Err(CliError::DaemonUnreachable) => {
+                        eprintln!("Error: Daemon unreachable");
+                        2
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        1
+                    }
+                }
+            }
+        },
+        Commands::Wifi { action } => match action {
+            WifiAction::Scan => {
+                request_exit_code_with_timeout(
+                    Request::new("wifi.scan", serde_json::Value::Null),
+                    Duration::from_secs(30),
+                )
+                .await
+            }
+            WifiAction::Disconnect => {
+                request_exit_code(Request::new("wifi.disconnect", serde_json::Value::Null)).await
+            }
+            WifiAction::Autoconnect => {
+                request_exit_code_with_timeout(
+                    Request::new("wifi.autoconnect", serde_json::Value::Null),
+                    Duration::from_secs(120),
+                )
+                .await
+            }
+            WifiAction::Power { state } => {
+                let enabled = matches!(state, PowerState::On);
+                request_exit_code(Request::new(
+                    "wifi.power",
+                    serde_json::json!({ "enabled": enabled }),
+                ))
+                .await
+            }
+            WifiAction::Connect {
+                ssid,
+                passphrase_stdin,
+                wait,
+            } => connect_wifi(ssid, passphrase_stdin, wait).await,
+        },
     };
 
     ExitCode::from(result as u8)
+}
+
+async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64) -> u8 {
+    let request = Request::new("wifi.connect", serde_json::json!({ "ssid": ssid }));
+    match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+        Ok(response) => print_response(response),
+        Err(CliError::CredentialRequired) => {
+            let passphrase = match read_passphrase(&ssid, passphrase_stdin) {
+                Ok(passphrase) => passphrase,
+                Err(error) => {
+                    eprintln!("Error: {}", error);
+                    return 1;
+                }
+            };
+
+            let request = Request::new(
+                "wifi.connect",
+                serde_json::json!({ "ssid": ssid, "passphrase": passphrase }),
+            );
+            match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+                Ok(response) => print_response(response),
+                Err(CliError::DaemonUnreachable) => {
+                    eprintln!("Error: Daemon unreachable");
+                    2
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    1
+                }
+            }
+        }
+        Err(CliError::DaemonUnreachable) => {
+            eprintln!("Error: Daemon unreachable");
+            2
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            1
+        }
+    }
+}
+
+fn print_response(response: Response) -> u8 {
+    if let Some(result) = response.result {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        0
+    } else if let Some(error) = response.error {
+        eprintln!("Error: {} - {}", error.code, error.message);
+        1
+    } else {
+        eprintln!("Unknown response");
+        1
+    }
+}
+
+fn read_passphrase(ssid: &str, from_stdin: bool) -> Result<String, std::io::Error> {
+    let passphrase = if from_stdin {
+        let mut passphrase = String::new();
+        std::io::stdin().read_line(&mut passphrase)?;
+        if passphrase.ends_with('\n') {
+            passphrase.pop();
+            if passphrase.ends_with('\r') {
+                passphrase.pop();
+            }
+        }
+        passphrase
+    } else {
+        rpassword::prompt_password(format!("Passphrase for {ssid}: "))?
+    };
+
+    if passphrase.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "passphrase must not be empty",
+        ));
+    }
+
+    Ok(passphrase)
+}
+
+async fn request_exit_code(request: Request) -> u8 {
+    request_exit_code_with_timeout(request, Duration::from_secs(5)).await
+}
+
+async fn request_exit_code_with_timeout(request: Request, response_timeout: Duration) -> u8 {
+    match send_request_with_timeout(request, response_timeout).await {
+        Ok(response) => {
+            if let Some(result) = response.result {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                0
+            } else if let Some(error) = response.error {
+                eprintln!("Error: {} - {}", error.code, error.message);
+                1
+            } else {
+                eprintln!("Unknown response");
+                1
+            }
+        }
+        Err(CliError::DaemonUnreachable) => {
+            eprintln!("Error: Daemon unreachable");
+            2
+        }
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -210,7 +520,7 @@ mod tests {
             transport.write_frame(&frame).await.expect("write response");
         });
 
-        let error = exchange(client, &request)
+        let error = exchange(client, &request, Duration::from_secs(5))
             .await
             .expect_err("mismatched response should fail");
         assert!(matches!(
@@ -235,7 +545,7 @@ mod tests {
                 .expect("request frame");
         });
 
-        let error = exchange(client, &request)
+        let error = exchange(client, &request, Duration::from_secs(5))
             .await
             .expect_err("empty response should fail");
         assert!(matches!(error, CliError::ConnectionClosed));

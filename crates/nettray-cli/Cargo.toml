@@ -10,4 +10,5 @@ nettray-core = { path = "../nettray-core" }
 clap = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+rpassword = { workspace = true }
 thiserror = { workspace = true }
