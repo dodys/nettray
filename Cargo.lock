@@ -326,7 +326,9 @@ name = "nettray-daemon"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "log",
  "nettray-core",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
