@@ -1,0 +1,618 @@
+// SPDX-License-Identifier: MIT
+use ksni::menu::{MenuItem, StandardItem, SubMenu};
+use ksni::{Category, Icon, Status, ToolTip, Tray};
+use nettray_core::state::StateSnapshot;
+use nettray_core::types::{AirplaneModeState, NettrayState, WifiNetwork, WifiState};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::icons;
+use crate::view;
+
+/// User actions requested from the menu, handed to the background worker.
+#[derive(Debug, Clone)]
+pub enum Action {
+    ToggleAirplane,
+    Scan,
+    Connect(String),
+    Disconnect,
+    /// Connects like iwd autoconnect would (scan + join a known network).
+    Autoconnect,
+    Wired {
+        interfaces: Vec<String>,
+        enabled: bool,
+    },
+    Quit,
+}
+
+/// The state rendered by the ksni tray.
+///
+/// `daemon_connected` and `snapshot` are only mutated through
+/// `ksni::Handle::update` from the subscription and updater tasks; menu
+/// callbacks forward actions over the unbounded channel without blocking.
+pub struct TrayState {
+    pub snapshot: Option<StateSnapshot>,
+    pub daemon_connected: bool,
+    pub actions: UnboundedSender<Action>,
+}
+
+impl TrayState {
+    fn state(&self) -> NettrayState {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.state.clone())
+            .unwrap_or_default()
+    }
+
+    fn action_item(&self, label: &str, enabled: bool, action: Action) -> MenuItem<Self> {
+        let sender = self.actions.clone();
+        StandardItem {
+            label: label.to_string(),
+            enabled,
+            activate: Box::new(move |_| {
+                let _ = sender.send(action.clone());
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn network_item(&self, network: &WifiNetwork) -> MenuItem<Self> {
+        self.action_item(
+            &view::network_label(network),
+            !network.connected,
+            Action::Connect(network.ssid.clone()),
+        )
+    }
+
+    /// "Wi-Fi networks" is the single entry point: its first item scans,
+    /// the rest are the last known scan results.
+    fn wifi_submenu(&self) -> MenuItem<Self> {
+        let state = self.state();
+        let scan_enabled = self.daemon_connected
+            && state.wifi_powered
+            && !matches!(state.wifi, WifiState::Scanning);
+
+        let mut submenu = vec![self.action_item("Scan for networks…", scan_enabled, Action::Scan)];
+        submenu.extend(
+            view::sorted_networks(&state.wifi_networks)
+                .iter()
+                .map(|n| self.network_item(n)),
+        );
+
+        SubMenu {
+            label: "Wi-Fi networks".to_string(),
+            enabled: self.daemon_connected,
+            submenu,
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// Wi-Fi connect/disconnect lever: `On` = connected to a network,
+    /// `Off` = not connected.
+    ///
+    /// Flipping it on connects (`wifi.autoconnect`: the daemon powers the
+    /// radio on if needed, scans, and joins the strongest known network).
+    /// Flipping it off disconnects from the network. All radio-state
+    /// reasoning lives in the daemon; the lever sends one verb per click.
+    fn wifi_lever(&self) -> MenuItem<Self> {
+        let connected = matches!(self.state().wifi, WifiState::Connected { .. });
+        self.action_item(
+            &view::lever_label("Wi-Fi", connected),
+            self.daemon_connected,
+            if connected {
+                Action::Disconnect
+            } else {
+                Action::Autoconnect
+            },
+        )
+    }
+
+    /// One aggregate wired lever: flipping it off turns every online
+    /// interface down, flipping it on turns every tracked interface up.
+    fn wired_lever(&self) -> MenuItem<Self> {
+        let state = self.state();
+        let tracked = !state.wired.interfaces.is_empty();
+        let online = view::wired_online(&state.wired);
+        let sender = self.actions.clone();
+
+        StandardItem {
+            label: view::lever_label("Wired", online),
+            enabled: tracked && self.daemon_connected,
+            activate: Box::new(move |tray: &mut Self| {
+                let state = tray.state();
+                let any_online = view::wired_online(&state.wired);
+                // Disabling targets the online interfaces; enabling targets
+                // every tracked interface (none of them are online then).
+                let interfaces = state
+                    .wired
+                    .interfaces
+                    .iter()
+                    .filter(|interface| !any_online || interface.online)
+                    .map(|interface| interface.name.clone())
+                    .collect();
+                let _ = sender.send(Action::Wired {
+                    interfaces,
+                    enabled: !any_online,
+                });
+            }),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn airplane_lever(&self) -> MenuItem<Self> {
+        let on = matches!(self.state().airplane, AirplaneModeState::On { .. });
+        self.action_item(
+            &view::lever_label("Airplane mode", on),
+            self.daemon_connected,
+            Action::ToggleAirplane,
+        )
+    }
+
+    /// The menu has a fixed structure: the same items always exist in the
+    /// same order, only enabled/disabled and labels change. Some SNI hosts
+    /// (ironbar among them) mis-apply structural menu updates, so nothing is
+    /// ever added or removed, and no separators are used.
+    fn build_menu(&self) -> Vec<MenuItem<Self>> {
+        vec![
+            self.wifi_submenu(),
+            self.wifi_lever(),
+            self.wired_lever(),
+            self.airplane_lever(),
+            self.action_item("Quit", true, Action::Quit),
+        ]
+    }
+}
+
+impl Tray for TrayState {
+    fn id(&self) -> String {
+        "nettray".to_string()
+    }
+
+    fn category(&self) -> Category {
+        Category::Hardware
+    }
+
+    fn title(&self) -> String {
+        "Nettray".to_string()
+    }
+
+    fn status(&self) -> Status {
+        Status::Active
+    }
+
+    fn icon_theme_path(&self) -> String {
+        icons::icon_theme_path().unwrap_or_default()
+    }
+
+    fn icon_name(&self) -> String {
+        // An absolute PNG path resolves as a local image on hosts like
+        // ironbar; the themed name is the fallback when the theme could
+        // not be installed.
+        icons::icon_file_path(view::glyph(&self.state(), self.daemon_connected))
+            .unwrap_or_else(|| view::icon_name(&self.state(), self.daemon_connected).to_string())
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        icons::icons(view::glyph(&self.state(), self.daemon_connected))
+    }
+
+    fn overlay_icon_name(&self) -> String {
+        view::overlay_icon_name(&self.state()).to_string()
+    }
+
+    fn overlay_icon_pixmap(&self) -> Vec<Icon> {
+        view::overlay_glyph(&self.state())
+            .map(icons::icons)
+            .unwrap_or_default()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        let state = self.state();
+        let airplane = match state.airplane {
+            AirplaneModeState::On { .. } => "on",
+            AirplaneModeState::Off => "off",
+        };
+        ToolTip {
+            icon_name: self.icon_name(),
+            icon_pixmap: self.icon_pixmap(),
+            title: "Nettray".to_string(),
+            description: format!(
+                "{}\nWired: {}\nAirplane mode: {airplane}",
+                view::wifi_status_label(&state.wifi, state.wifi_powered),
+                if view::wired_online(&state.wired) {
+                    "on"
+                } else {
+                    "off"
+                },
+            ),
+        }
+    }
+
+    fn menu_about_to_show(&mut self) {
+        log::debug!("tray menu about to show");
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        self.build_menu()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nettray_core::types::{PortalState, WifiSecurity, WiredInterface};
+
+    fn wifi_network(ssid: &str, signal: u8, connected: bool) -> WifiNetwork {
+        WifiNetwork {
+            path: format!("/net/connman/iwd/phy0/1/{ssid}"),
+            ssid: ssid.to_string(),
+            security: WifiSecurity::Psk,
+            signal,
+            known: true,
+            connected,
+        }
+    }
+
+    fn wired_interface(online: bool) -> WiredInterface {
+        WiredInterface {
+            index: 2,
+            name: "eth0".to_string(),
+            operational_state: if online { "routable" } else { "off" }.to_string(),
+            carrier_state: if online { "carrier" } else { "none" }.to_string(),
+            online_state: if online { "online" } else { "" }.to_string(),
+            administrative_state: "configured".to_string(),
+            online,
+        }
+    }
+
+    /// Builds a tray plus the receiving end of its action channel.
+    fn test_tray(
+        networks: Vec<WifiNetwork>,
+        wired: Option<bool>,
+        connected: bool,
+    ) -> (TrayState, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        test_tray_with_power(networks, wired, true, connected)
+    }
+
+    fn test_tray_with_power(
+        networks: Vec<WifiNetwork>,
+        wired: Option<bool>,
+        powered: bool,
+        connected: bool,
+    ) -> (TrayState, tokio::sync::mpsc::UnboundedReceiver<Action>) {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = NettrayState {
+            wifi_networks: networks,
+            wifi_powered: powered,
+            ..Default::default()
+        };
+        if let Some(online) = wired {
+            state.wired.interfaces.push(wired_interface(online));
+        }
+        (
+            TrayState {
+                snapshot: Some(StateSnapshot { revision: 1, state }),
+                daemon_connected: connected,
+                actions: sender,
+            },
+            receiver,
+        )
+    }
+
+    fn labels(menu: &[MenuItem<TrayState>]) -> Vec<String> {
+        menu.iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.label.clone()),
+                MenuItem::SubMenu(item) => Some(format!("{}submenu", item.label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wifi_submenu(menu: Vec<MenuItem<TrayState>>) -> Vec<MenuItem<TrayState>> {
+        menu.into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == "Wi-Fi networks" => {
+                    Some(submenu.submenu)
+                }
+                _ => None,
+            })
+            .expect("wifi networks submenu")
+    }
+
+    /// Activates every item whose label matches, recursing into submenus.
+    fn click(items: Vec<MenuItem<TrayState>>, label: &str, target: &mut TrayState) {
+        for item in items {
+            match item {
+                MenuItem::Standard(item) if item.label == label => (item.activate)(target),
+                MenuItem::SubMenu(submenu) => click(submenu.submenu, label, target),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn menu_structure_is_fixed_across_daemon_states() {
+        let (connected_tray, _actions) = test_tray(Vec::new(), Some(true), true);
+        let (offline_tray, _actions) = test_tray(Vec::new(), None, false);
+
+        let connected = labels(&connected_tray.build_menu());
+        let offline = labels(&offline_tray.build_menu());
+
+        assert_eq!(
+            connected.len(),
+            offline.len(),
+            "same items in the same order regardless of state"
+        );
+        assert_eq!(connected.last(), Some(&"Quit".to_string()));
+        assert_eq!(offline.last(), Some(&"Quit".to_string()));
+    }
+
+    #[test]
+    fn menu_has_no_separators() {
+        let (tray, _actions) = test_tray(Vec::new(), Some(true), true);
+        assert!(
+            !tray
+                .build_menu()
+                .iter()
+                .any(|item| matches!(item, MenuItem::Separator)),
+            "separators break some SNI hosts' section handling"
+        );
+    }
+
+    #[test]
+    fn menu_shows_lever_positions() {
+        let (tray, _actions) = test_tray(Vec::new(), Some(true), true);
+        assert_eq!(
+            labels(&tray.build_menu()),
+            [
+                "Wi-Fi networkssubmenu",
+                "Wi-Fi: Off ○──",
+                "Wired: On  ──●",
+                "Airplane mode: Off ○──",
+                "Quit"
+            ]
+        );
+    }
+
+    #[test]
+    fn controls_are_disabled_while_the_daemon_is_unreachable() {
+        let (tray, _actions) = test_tray(Vec::new(), Some(false), false);
+
+        let enabled_flags: Vec<bool> = tray
+            .build_menu()
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) => Some(item.enabled),
+                MenuItem::SubMenu(item) => Some(item.enabled),
+                _ => None,
+            })
+            .collect();
+
+        // Submenu, Wi-Fi lever, Wired lever, Airplane lever — all disabled;
+        // Quit stays enabled.
+        assert_eq!(enabled_flags, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn wifi_submenu_opens_with_a_scan_item() {
+        let (tray, _actions) = test_tray(vec![wifi_network("home", 90, false)], None, true);
+
+        let submenu_labels = labels(&wifi_submenu(tray.build_menu()));
+        assert_eq!(
+            submenu_labels,
+            ["Scan for networks…", "▂▄▆█ home"],
+            "scan is the first submenu entry"
+        );
+    }
+
+    #[test]
+    fn scan_is_disabled_while_scanning_or_powered_off() {
+        let (mut tray, _actions) = test_tray(Vec::new(), None, true);
+        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Scanning;
+
+        let scan_enabled = |tray: &TrayState| {
+            wifi_submenu(tray.build_menu())
+                .into_iter()
+                .find_map(|item| match item {
+                    MenuItem::Standard(item) if item.label == "Scan for networks…" => {
+                        Some(item.enabled)
+                    }
+                    _ => None,
+                })
+                .expect("scan item")
+        };
+        assert!(!scan_enabled(&tray), "disabled while scanning");
+
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, false, true);
+        assert!(!scan_enabled(&tray), "disabled while the radio is off");
+    }
+
+    #[test]
+    fn connected_network_is_listed_and_disabled() {
+        let network = wifi_network("home", 90, true);
+        let (mut tray, _actions) = test_tray(vec![network], None, true);
+        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
+            ssid: "home".to_string(),
+            portal: PortalState::None,
+            signal: 90,
+        };
+
+        let results = wifi_submenu(tray.build_menu())
+            .into_iter()
+            .filter_map(|item| match item {
+                MenuItem::Standard(item) if item.label != "Scan for networks…" => {
+                    Some((item.label.clone(), item.enabled))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results, vec![("✓ ▂▄▆█ home".to_string(), false)]);
+    }
+
+    #[test]
+    fn scan_results_are_sorted_strongest_first() {
+        let networks = vec![
+            wifi_network("weak", 20, false),
+            wifi_network("best", 90, false),
+        ];
+        let (tray, _actions) = test_tray(networks, None, true);
+
+        let submenu_labels = labels(&wifi_submenu(tray.build_menu()));
+        assert_eq!(
+            submenu_labels,
+            ["Scan for networks…", "▂▄▆█ best", "▂ weak"]
+        );
+    }
+
+    #[test]
+    fn wifi_lever_flips_the_connection() {
+        // Connected → click disconnects from the network.
+        let (mut tray, mut actions) = test_tray(Vec::new(), None, true);
+        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
+            ssid: "home".to_string(),
+            portal: PortalState::None,
+            signal: 90,
+        };
+        let mut target = tray.clone_state();
+        click(tray.build_menu(), "Wi-Fi: On  ──●", &mut target);
+        assert!(matches!(actions.try_recv(), Ok(Action::Disconnect)));
+
+        // Disconnected → click autoconnects, whatever the radio state.
+        let (tray, mut actions) = test_tray(Vec::new(), None, true);
+        let mut target = test_tray(Vec::new(), None, true).0;
+        click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
+        assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
+
+        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, false, true);
+        let mut target = test_tray_with_power(Vec::new(), None, false, true).0;
+        click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
+        assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
+    }
+
+    #[test]
+    fn wired_lever_turns_online_interfaces_off() {
+        let (tray, mut actions) = test_tray(Vec::new(), Some(true), true);
+        let mut target = test_tray(Vec::new(), Some(true), true).0;
+        click(tray.build_menu(), "Wired: On  ──●", &mut target);
+
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Wired {
+                ref interfaces,
+                enabled: false,
+            }) if interfaces == &vec!["eth0".to_string()]
+        ));
+    }
+
+    #[test]
+    fn wired_lever_turns_every_tracked_interface_on_when_all_offline() {
+        let (tray, mut actions) = test_tray(Vec::new(), Some(false), true);
+        let mut target = test_tray(Vec::new(), Some(false), true).0;
+        click(tray.build_menu(), "Wired: Off ○──", &mut target);
+
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Wired {
+                ref interfaces,
+                enabled: true,
+            }) if interfaces == &vec!["eth0".to_string()]
+        ));
+    }
+
+    #[test]
+    fn airplane_lever_is_queued_from_the_menu() {
+        let (tray, mut actions) = test_tray(Vec::new(), None, true);
+        let mut target = test_tray(Vec::new(), None, true).0;
+        click(tray.build_menu(), "Airplane mode: Off ○──", &mut target);
+        assert!(matches!(actions.try_recv(), Ok(Action::ToggleAirplane)));
+    }
+
+    #[test]
+    fn airplane_on_reflects_in_lever_and_overlay_icon() {
+        let (mut tray, _actions) = test_tray(Vec::new(), None, true);
+        tray.snapshot.as_mut().unwrap().state.airplane = AirplaneModeState::On {
+            was_blocked_before: false,
+        };
+
+        assert!(labels(&tray.build_menu()).contains(&"Airplane mode: On  ──●".to_string()));
+        // The base icon follows connectivity; airplane mode is the overlay.
+        assert!(tray.icon_name().ends_with("nettray-offline.png"));
+        assert_eq!(tray.overlay_icon_name(), "nettray-airplane");
+        assert_pixmaps_equal(
+            tray.overlay_icon_pixmap(),
+            icons::icons(view::Glyph::Airplane),
+        );
+        assert_pixmaps_equal(tray.icon_pixmap(), icons::icons(view::Glyph::Offline));
+    }
+
+    #[test]
+    fn unknown_networks_queue_connect_actions() {
+        let network = wifi_network("coffee-shop", 50, false);
+        let (tray, mut actions) = test_tray(vec![network], None, true);
+        let mut target = test_tray(Vec::new(), None, true).0;
+        click(tray.build_menu(), "▂▄ coffee-shop", &mut target);
+
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Connect(ssid)) if ssid == "coffee-shop"
+        ));
+    }
+
+    #[test]
+    fn tooltip_reports_radio_off_state() {
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, false, true);
+        let tooltip = tray.tool_tip();
+        assert!(tooltip.description.contains("Wi-Fi: radio off"));
+    }
+
+    #[test]
+    fn disconnected_daemon_icon_and_pixmap_are_offline() {
+        let (tray, _actions) = test_tray(Vec::new(), None, false);
+        // The icon name is an absolute PNG path from the embedded theme.
+        assert!(tray.icon_name().ends_with("nettray-offline.png"));
+        assert_pixmaps_equal(tray.icon_pixmap(), icons::icons(view::Glyph::Offline));
+    }
+
+    #[test]
+    fn icon_names_point_at_installed_theme_pngs() {
+        for (glyph, name) in [
+            (view::Glyph::Airplane, "nettray-airplane"),
+            (view::Glyph::Wireless, "nettray-wireless"),
+            (view::Glyph::Wired, "nettray-wired"),
+            (view::Glyph::Offline, "nettray-offline"),
+        ] {
+            let path = icons::icon_file_path(glyph).expect("embedded theme installed");
+            assert!(
+                path.ends_with(&format!("32x32/apps/{name}.png")),
+                "unexpected icon path: {path}"
+            );
+            assert!(
+                std::path::Path::new(&path).is_file(),
+                "icon file missing: {path}"
+            );
+        }
+    }
+
+    impl TrayState {
+        /// A mutable stand-in for menu activation callbacks in tests.
+        fn clone_state(&self) -> TrayState {
+            TrayState {
+                snapshot: self.snapshot.clone(),
+                daemon_connected: self.daemon_connected,
+                actions: self.actions.clone(),
+            }
+        }
+    }
+
+    fn assert_pixmaps_equal(actual: Vec<Icon>, expected: Vec<Icon>) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.width, expected.width);
+            assert_eq!(actual.height, expected.height);
+            assert_eq!(actual.data, expected.data);
+        }
+    }
+}
