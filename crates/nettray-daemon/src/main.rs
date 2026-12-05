@@ -6,6 +6,7 @@ mod state;
 
 use std::sync::Arc;
 
+use nettray_core::Config;
 use state::DaemonState;
 use tokio::sync::Mutex;
 
@@ -21,10 +22,16 @@ enum DaemonError {
 async fn main() -> Result<(), DaemonError> {
     env_logger::init();
 
+    let config = load_config()?;
+
     let listener = socket::get_listener()?;
-    let mut daemon_state = DaemonState::new().await?;
+    let mut daemon_state = DaemonState::new(&config.wired).await?;
     daemon_state.refresh_state().await?;
     let daemon_state = Arc::new(Mutex::new(daemon_state));
+
+    if let Err(error) = DaemonState::spawn_wired_monitor(&daemon_state).await {
+        log::warn!("wired event monitoring unavailable: {error}");
+    }
 
     if let Err(error) = DaemonState::spawn_wifi_monitor(&daemon_state).await {
         log::warn!("wifi event monitoring unavailable: {error}");
@@ -41,5 +48,19 @@ async fn main() -> Result<(), DaemonError> {
                 log::debug!("client connection ended: {error}");
             }
         });
+    }
+}
+
+fn load_config() -> Result<Config, DaemonError> {
+    let path =
+        std::env::var("NETTRAY_CONFIG").unwrap_or_else(|_| "/etc/nettray/config.toml".to_string());
+
+    match Config::load(&path) {
+        Ok(config) => Ok(config),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            log::info!("configuration file {path} not found; using defaults");
+            Ok(Config::default())
+        }
+        Err(error) => Err(error.into()),
     }
 }

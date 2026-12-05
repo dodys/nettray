@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use nettray_core::config::WiredConfig;
 use nettray_core::ipc::{ErrorCode, Request, Response};
-use nettray_core::state::{StateHub, StateSnapshot};
-use nettray_core::types::{AirplaneModeState, NettrayState, WifiStatus};
+use nettray_core::state::StateHub;
+use nettray_core::types::{AirplaneModeState, NettrayState, WifiStatus, WiredState};
 use tokio::sync::{Mutex, mpsc, watch};
+
+use nettray_core::state::StateSnapshot;
 
 use crate::actions::airplane::AirplaneMode;
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
+use crate::backends::wired::WiredBackend;
 
 pub(crate) type SharedDaemonState = Arc<Mutex<DaemonState>>;
 
@@ -16,6 +20,7 @@ pub(crate) struct DaemonState {
     events: StateHub,
     airplane: AirplaneMode,
     wifi: Box<dyn WifiBackend>,
+    wired: WiredBackend,
 }
 
 impl DaemonState {
@@ -23,10 +28,11 @@ impl DaemonState {
         self.events.subscribe()
     }
 
-    pub(crate) async fn new() -> Result<Self, std::io::Error> {
+    pub(crate) async fn new(wired: &WiredConfig) -> Result<Self, std::io::Error> {
         let airplane = AirplaneMode::new()?;
         airplane.restore()?;
         let wifi = IwdWifiBackend::new().await?;
+        let wired = WiredBackend::new(wired).await?;
         let state = NettrayState::default();
 
         Ok(Self {
@@ -34,12 +40,14 @@ impl DaemonState {
             state,
             airplane,
             wifi: Box::new(wifi),
+            wired,
         })
     }
 
     pub(crate) async fn refresh_state(&mut self) -> Result<(), std::io::Error> {
         self.refresh_wifi().await?;
         self.refresh_airplane().await?;
+        self.refresh_wired().await?;
         self.publish_state();
         Ok(())
     }
@@ -62,8 +70,39 @@ impl DaemonState {
         Ok(airplane)
     }
 
+    pub(crate) async fn refresh_wired(&mut self) -> Result<WiredState, std::io::Error> {
+        let wired = self.wired.get_state_async().await?;
+        self.state.wired = wired.clone();
+        Ok(wired)
+    }
+
     fn publish_state(&mut self) {
         self.events.publish(self.state.clone());
+    }
+
+    pub(crate) async fn spawn_wired_monitor(
+        state: &SharedDaemonState,
+    ) -> Result<(), std::io::Error> {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        state
+            .lock()
+            .await
+            .wired
+            .spawn_property_monitor(events)
+            .await?;
+
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            while updates.recv().await.is_some() {
+                let mut daemon = state.lock().await;
+                match daemon.refresh_wired().await {
+                    Ok(_) => daemon.publish_state(),
+                    Err(error) => log::warn!("wired refresh failed: {error}"),
+                }
+            }
+        });
+
+        Ok(())
     }
 
     pub(crate) async fn spawn_wifi_monitor(
@@ -280,6 +319,53 @@ impl DaemonState {
                     Response::error(req.id, ErrorCode::InternalError, e.to_string())
                 }
             },
+            "wired.status" => match self.refresh_wired().await {
+                Ok(state) => {
+                    self.publish_state();
+                    match serde_json::to_value(&state) {
+                        Ok(value) => Response::success(req.id, value),
+                        Err(error) => {
+                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::error!("wired.status failed: {}", e);
+                    Response::error(req.id, ErrorCode::InternalError, e.to_string())
+                }
+            },
+            "wired.toggle" => {
+                let Some(interface) = req.params.get("interface").and_then(|v| v.as_str()) else {
+                    return Response::error(
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        "interface parameter is required".to_string(),
+                    );
+                };
+                let enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                log::info!(
+                    "wired.toggle called with interface={}, enabled={}",
+                    interface,
+                    enabled
+                );
+                match self.wired.toggle_interface(interface, enabled).await {
+                    Ok(_) => match self.refresh_wired().await {
+                        Ok(_) => {
+                            self.publish_state();
+                            Response::success(req.id, serde_json::json!({"result": "ok"}))
+                        }
+                        Err(error) => {
+                            log::error!("wired.toggle state refresh failed: {}", error);
+                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                        }
+                    },
+                    Err(e) => Response::error(req.id, ErrorCode::InternalError, e.to_string()),
+                }
+            }
             _ => Response::error(
                 req.id,
                 ErrorCode::MethodNotFound,
