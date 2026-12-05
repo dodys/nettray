@@ -50,6 +50,8 @@ fn test_error_code_uses_machine_readable_serialization() {
         (ErrorCode::VersionMismatch, "version_mismatch"),
         (ErrorCode::MethodNotFound, "method_not_found"),
         (ErrorCode::InvalidParams, "invalid_params"),
+        (ErrorCode::CredentialRequired, "credential_required"),
+        (ErrorCode::UnsupportedSecurity, "unsupported_security"),
         (ErrorCode::InternalError, "internal_error"),
     ] {
         let json = serde_json::to_string(&code).unwrap();

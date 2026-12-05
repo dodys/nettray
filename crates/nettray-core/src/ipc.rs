@@ -36,6 +36,8 @@ pub enum ErrorCode {
     VersionMismatch,
     MethodNotFound,
     InvalidParams,
+    CredentialRequired,
+    UnsupportedSecurity,
     InternalError,
 }
 
@@ -46,6 +48,8 @@ impl std::fmt::Display for ErrorCode {
             ErrorCode::VersionMismatch => write!(f, "version_mismatch"),
             ErrorCode::MethodNotFound => write!(f, "method_not_found"),
             ErrorCode::InvalidParams => write!(f, "invalid_params"),
+            ErrorCode::CredentialRequired => write!(f, "credential_required"),
+            ErrorCode::UnsupportedSecurity => write!(f, "unsupported_security"),
             ErrorCode::InternalError => write!(f, "internal_error"),
         }
     }
