@@ -11,3 +11,5 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 env_logger = { workspace = true }
+serde = { workspace = true }
+log = { workspace = true }

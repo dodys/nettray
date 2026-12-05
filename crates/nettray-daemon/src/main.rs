@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+mod actions;
 mod socket;
 mod state;
 
@@ -20,18 +21,20 @@ async fn main() -> Result<(), DaemonError> {
     env_logger::init();
 
     let listener = socket::get_listener()?;
-    let mut daemon_state = DaemonState::new();
+    let mut daemon_state = DaemonState::new().await?;
     daemon_state.refresh_state().await?;
     let daemon_state = Arc::new(Mutex::new(daemon_state));
 
-    println!("Nettray-daemon listening");
+    log::info!("Nettray-daemon ready");
 
     loop {
         let (socket, _) = listener.accept().await?;
         let state = Arc::clone(&daemon_state);
 
         tokio::spawn(async move {
-            let _ = socket::serve_connection(socket, state).await;
+            if let Err(error) = socket::serve_connection(socket, state).await {
+                log::debug!("client connection ended: {error}");
+            }
         });
     }
 }
