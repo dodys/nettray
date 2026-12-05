@@ -1,0 +1,154 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# Installing nettray
+
+## Requirements
+
+- Linux with a kernel ≥ 5.6 (WireGuard netlink)
+- **Wi-Fi:** [`iwd`](https://wireless.wiki.kernel.org/en/users/documentation/iwd)
+  running — nettray is an iwd client, not a wpa_supplicant one
+- **Wired:** `systemd-networkd` running (nettray reads link state from
+  `org.freedesktop.network1` and flips `IFF_UP` via rtnetlink)
+- **DNS:** `systemd-resolved` is assumed; nettray never touches
+  `resolv.conf`
+- **Tray:** a desktop with a StatusNotifierItem host (KDE Plasma, GNOME +
+  AppIndicator extension, ironbar's tray module, …)
+- **VPN:** OpenVPN profiles additionally need the `openvpn` binary;
+  WireGuard needs only the kernel module
+- **Wi-Fi addressing:** iwd handles L2 only (scan/auth/associate) — by
+  default it runs **no DHCP client**. Addressing must come from networkd
+  (recommended, see below) or iwd's own `EnableNetworkConfiguration=true`.
+  Without either, Wi-Fi ends up IPv6-only (kernel SLAAC works, no IPv4
+  lease is ever requested).
+
+## Arch Linux (AUR)
+
+Install `nettray` from the AUR (build files live in `packaging/aur/`):
+
+```bash
+paru -S nettray
+sudo systemctl enable --now nettray-daemon.service
+```
+
+The package installs `nettray-daemon`, `nettray-tray`, `nettray-cli`, the
+systemd unit, and a commented default `/etc/nettray/config.toml`.
+
+## From source
+
+```bash
+git clone https://github.com/dodys/nettray
+cd nettray
+cargo build --locked --release --workspace
+
+sudo install -Dm755 target/release/nettray-daemon /usr/bin/nettray-daemon
+sudo install -Dm755 target/release/nettray-tray /usr/bin/nettray-tray
+sudo install -Dm755 target/release/nettray-cli /usr/bin/nettray-cli
+sudo install -Dm644 packaging/systemd/nettray-daemon.service \
+  /usr/lib/systemd/system/nettray-daemon.service
+sudo install -Dm644 packaging/config.toml /etc/nettray/config.toml
+
+sudo systemctl enable --now nettray-daemon.service
+```
+
+## Socket permissions
+
+The daemon listens on `/run/nettray/nettray.sock` with mode `0660`,
+owned `root:wheel` (the unit's `Group=wheel` owns the `RuntimeDirectory`).
+Socket permissions are the **only** authentication boundary — anything that
+can connect to the socket can control networking.
+
+- Desktop user in the `wheel` group: nothing to do.
+- Otherwise add the user to `wheel`, or override the ownership/mode in a
+  systemd drop-in (`systemctl edit nettray-daemon`).
+
+## Wi-Fi addressing (required)
+
+iwd does L2 only by default — **someone must run DHCPv4 for wlan**. The
+recommended setup (matching nettray's model: networkd addresses, resolved
+resolves) is a `.network` file:
+
+```ini
+# /etc/systemd/network/20-wlan.network
+[Match]
+Type=wlan
+
+[Network]
+DHCP=yes
+IgnoreCarrierLoss=3s
+```
+
+```bash
+sudo systemctl restart systemd-networkd
+```
+
+`Type=wlan` matches any Wi-Fi interface; `IgnoreCarrierLoss=3s` keeps the
+lease stable across iwd's roaming. Do **not** also set iwd's
+`EnableNetworkConfiguration=true` — the two would fight over the interface.
+
+## Running the tray
+
+`nettray-tray` runs in your desktop session (autostart entry or your
+compositor's config — e.g. Hyprland's `exec-once`):
+
+```bash
+nettray-tray &
+```
+
+It connects to the daemon, subscribes to state events, and reconnects with
+backoff if the daemon restarts. Without a daemon it shows an offline menu.
+
+## Configuration
+
+`/etc/nettray/config.toml` (override with `NETTRAY_CONFIG`):
+
+```toml
+[prefer_wired]
+# Wi-Fi disconnects (after a 2s debounce) when a wired link stays routable;
+# Wi-Fi autoconnects again when the wired link goes away.
+enabled = true
+
+[wired]
+# Optional exact allowlist. Empty auto-detects physical wired interfaces;
+# nonempty lists may intentionally include virtual ones.
+interfaces = []
+
+[wireguard]
+config_dir = "/etc/wireguard"
+
+[openvpn]
+config_dir = "/etc/openvpn/client"
+```
+
+## VPN profiles
+
+- **WireGuard:** wg-quick-style files at `/etc/wireguard/<name>.conf` — the same files `wg-quick` uses; profiles are shared, not copied
+  (`PrivateKey`, `Address`, `[Peer]` with `AllowedIPs`/`Endpoint`, …). The
+  profile name becomes the interface name (sanitized, ≤ 15 chars). `DNS=`
+  lines are applied like wg-quick's, through systemd-resolved: the
+  nameservers and any search domains are set on the tunnel's link, and with
+  nameservers only, every DNS query goes through the tunnel. A `DNS=` line
+  without a nameserver is ignored.
+- **OpenVPN:** standard client configs at `/etc/openvpn/client/<name>.conf`.
+  Auth-user-pass profiles: `nettray vpn up <name> --auth-stdin` prompts for
+  username (echoed) and password (hidden) and answers the daemon's
+  management-socket handshake. Credentials live in daemon memory for that
+  attempt only.
+
+## Upgrades
+
+`sudo pkill nettray-daemon` **before** replacing the binary, then start the
+new daemon. The old process keeps serving the socket file if you skip this,
+and you end up with two daemons and confusing mixed state.
+
+## Troubleshooting
+
+- **Tray shows nothing:** check for an SNI host; check the tray log
+  (`RUST_LOG=debug nettray-tray`).
+- **Daemon unreachable:** `systemctl status nettray-daemon`, socket
+  permissions (`ls -l /run/nettray/nettray.sock`), stale instances
+  (`pgrep nettray-daemon`).
+- **Wi-Fi never connects:** `iwctl` works but nettray doesn't → check the
+  user can read the socket; check `journalctl -u nettray-daemon`.
+- **Wired shows nothing:** networkd not running, or the interface is a
+  virtual/bridge type that nettray filters by default (use
+  `[wired].interfaces` to allowlist it).
