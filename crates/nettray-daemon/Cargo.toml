@@ -13,3 +13,6 @@ thiserror = { workspace = true }
 env_logger = { workspace = true }
 serde = { workspace = true }
 log = { workspace = true }
+async-trait = "0.1"
+futures-util = "0.3"
+zbus = { version = "6.3", default-features = false, features = ["tokio", "proxy", "service"] }

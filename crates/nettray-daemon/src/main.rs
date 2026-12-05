@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 mod actions;
+mod backends;
 mod socket;
 mod state;
 
@@ -24,6 +25,10 @@ async fn main() -> Result<(), DaemonError> {
     let mut daemon_state = DaemonState::new().await?;
     daemon_state.refresh_state().await?;
     let daemon_state = Arc::new(Mutex::new(daemon_state));
+
+    if let Err(error) = DaemonState::spawn_wifi_monitor(&daemon_state).await {
+        log::warn!("wifi event monitoring unavailable: {error}");
+    }
 
     log::info!("Nettray-daemon ready");
 

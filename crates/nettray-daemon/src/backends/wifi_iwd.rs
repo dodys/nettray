@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: MIT
+use std::collections::HashMap;
+use std::io;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use nettray_core::types::{PortalState, WifiNetwork, WifiSecurity, WifiState, WifiStatus};
+use tokio::sync::{Mutex, mpsc};
+use zbus::message::Type;
+use zbus::proxy;
+use zbus::{Connection, DBusError, MatchRule, MessageStream, Optional, OwnedObjectPath};
+
+const IWD_SERVICE: &str = "net.connman.iwd";
+const IWD_AGENT_PATH: &str = "/nettray/iwd_agent";
+const SCAN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[proxy(
+    interface = "org.freedesktop.DBus.ObjectManager",
+    default_service = "net.connman.iwd",
+    default_path = "/"
+)]
+trait IwdObjectManager {
+    fn get_managed_objects(&self) -> zbus::Result<zbus::fdo::ManagedObjects>;
+}
+
+#[proxy(
+    interface = "net.connman.iwd.Station",
+    default_service = "net.connman.iwd"
+)]
+trait IwdStation {
+    fn scan(&self) -> zbus::Result<()>;
+
+    fn get_ordered_networks(&self) -> zbus::Result<Vec<(OwnedObjectPath, i16)>>;
+
+    #[zbus(property)]
+    fn state(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn scanning(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn connected_network(&self) -> zbus::Result<Optional<OwnedObjectPath>>;
+
+    fn disconnect(&self) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "net.connman.iwd.Network",
+    default_service = "net.connman.iwd"
+)]
+trait IwdNetwork {
+    fn connect(&self) -> zbus::Result<()>;
+
+    fn disconnect(&self) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn name(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn connected(&self) -> zbus::Result<bool>;
+
+    #[zbus(property, name = "Type")]
+    fn network_type(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn known_network(&self) -> zbus::Result<Optional<OwnedObjectPath>>;
+}
+
+#[proxy(
+    interface = "net.connman.iwd.AgentManager",
+    default_service = "net.connman.iwd",
+    default_path = "/net/connman/iwd"
+)]
+trait IwdAgentManager {
+    fn register_agent(&self, path: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
+
+    fn unregister_agent(&self, path: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
+}
+
+#[derive(Debug, DBusError)]
+#[zbus(prefix = "net.connman.iwd.Agent.Error")]
+enum IwdAgentError {
+    Canceled,
+}
+
+#[derive(Clone)]
+struct IwdAgent {
+    credentials: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[zbus::interface(name = "net.connman.iwd.Agent")]
+impl IwdAgent {
+    async fn request_passphrase(
+        &self,
+        network: zbus::ObjectPath<'_>,
+    ) -> Result<String, IwdAgentError> {
+        self.credentials
+            .lock()
+            .await
+            .get(network.as_str())
+            .cloned()
+            .ok_or(IwdAgentError::Canceled)
+    }
+
+    async fn request_private_key_passphrase(
+        &self,
+        _network: zbus::ObjectPath<'_>,
+    ) -> Result<String, IwdAgentError> {
+        Err(IwdAgentError::Canceled)
+    }
+
+    async fn release(&self) {}
+
+    async fn request_user_name_and_password(
+        &self,
+        _network: zbus::ObjectPath<'_>,
+        _user: String,
+    ) -> Result<(String, String), IwdAgentError> {
+        Err(IwdAgentError::Canceled)
+    }
+
+    async fn cancel(&self, _reason: String) {
+        // The pending credential was supplied only for one Connect() call and
+        // is removed by the caller. Nothing else needs cleanup here.
+    }
+}
+
+/// Wi-Fi operations backed by iwd over D-Bus.
+pub struct IwdWifiBackend {
+    connection: Connection,
+    credentials: Arc<Mutex<HashMap<String, String>>>,
+}
+
+#[async_trait]
+pub trait WifiBackend: Send + Sync {
+    async fn status(&self) -> io::Result<WifiStatus>;
+    async fn scan(&self) -> io::Result<WifiStatus>;
+    async fn connect(&self, ssid: &str, passphrase: Option<&str>) -> io::Result<WifiStatus>;
+    async fn disconnect(&self) -> io::Result<WifiStatus>;
+    async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()>;
+}
+
+impl IwdWifiBackend {
+    pub async fn new() -> io::Result<Self> {
+        let connection = Connection::system()
+            .await
+            .map_err(|error| io::Error::other(format!("connect to system D-Bus: {error}")))?;
+        let credentials = Arc::new(Mutex::new(HashMap::new()));
+
+        connection
+            .object_server()
+            .at(
+                IWD_AGENT_PATH,
+                IwdAgent {
+                    credentials: Arc::clone(&credentials),
+                },
+            )
+            .await
+            .map_err(|error| io::Error::other(format!("serve iwd agent: {error}")))?;
+
+        let manager = IwdAgentManagerProxy::new(&connection)
+            .await
+            .map_err(|error| io::Error::other(format!("connect to iwd: {error}")))?;
+        let path = zbus::ObjectPath::try_from(IWD_AGENT_PATH)
+            .map_err(|error| io::Error::other(format!("invalid agent path: {error}")))?;
+        manager
+            .register_agent(&path)
+            .await
+            .map_err(|error| io::Error::other(format!("register iwd agent: {error}")))?;
+
+        Ok(Self {
+            connection,
+            credentials,
+        })
+    }
+
+    async fn object_manager(&self) -> io::Result<IwdObjectManagerProxy<'_>> {
+        IwdObjectManagerProxy::new(&self.connection)
+            .await
+            .map_err(|error| io::Error::other(format!("connect to iwd: {error}")))
+    }
+
+    async fn station_proxy<'a>(&self, path: &'a str) -> io::Result<IwdStationProxy<'a>> {
+        IwdStationProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|error| io::Error::other(format!("open iwd station: {error}")))
+    }
+
+    async fn network_proxy<'a>(&self, path: &'a str) -> io::Result<IwdNetworkProxy<'a>> {
+        IwdNetworkProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|error| io::Error::other(format!("open iwd network: {error}")))
+    }
+
+    async fn managed_objects(&self) -> io::Result<zbus::fdo::ManagedObjects> {
+        self.object_manager()
+            .await?
+            .get_managed_objects()
+            .await
+            .map_err(|error| io::Error::other(format!("list iwd objects: {error}")))
+    }
+
+    async fn station_paths(&self) -> io::Result<Vec<OwnedObjectPath>> {
+        let objects = self.managed_objects().await?;
+        let mut stations = objects
+            .into_iter()
+            .filter(|(_, interfaces)| interfaces.contains_key("net.connman.iwd.Station"))
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        stations.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(stations)
+    }
+
+    async fn primary_station_path(&self) -> io::Result<OwnedObjectPath> {
+        let paths = self.station_paths().await?;
+        paths
+            .first()
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no iwd station is available"))
+    }
+
+    async fn read_network(&self, path: OwnedObjectPath, signal: i16) -> io::Result<WifiNetwork> {
+        let proxy = self.network_proxy(path.as_str()).await?;
+        let ssid = property(&proxy.name().await, "name")?;
+        let security = match property(&proxy.network_type().await, "security")?.as_str() {
+            "open" => WifiSecurity::Open,
+            "wep" => WifiSecurity::Wep,
+            "psk" => WifiSecurity::Psk,
+            "8021x" => WifiSecurity::Wpa8021x,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported iwd network type: {other}"),
+                ));
+            }
+        };
+        let connected = property(&proxy.connected().await, "connected")?;
+        let known = proxy
+            .known_network()
+            .await
+            .map(|known| known.is_some())
+            .unwrap_or(false);
+
+        Ok(WifiNetwork {
+            path: path.to_string(),
+            ssid,
+            security,
+            signal: signal_percent(signal),
+            known,
+            connected,
+        })
+    }
+
+    async fn status(&self) -> io::Result<WifiStatus> {
+        let station_path = self.primary_station_path().await?;
+        let station = self.station_proxy(station_path.as_str()).await?;
+        let scanning = property(&station.scanning().await, "scanning")?;
+        let raw_state = property(&station.state().await, "station state")?;
+        let connected_path: Option<String> =
+            station
+                .connected_network()
+                .await
+                .ok()
+                .and_then(|connected| {
+                    let connected: Option<OwnedObjectPath> = connected.into();
+                    connected.map(|path| path.to_string())
+                });
+        let ordered = station
+            .get_ordered_networks()
+            .await
+            .map_err(|error| io::Error::other(format!("read iwd networks: {error}")))?;
+
+        let mut networks = Vec::with_capacity(ordered.len());
+        for (path, signal) in ordered {
+            let network = self.read_network(path, signal).await?;
+            networks.push(network);
+        }
+
+        let connected_network = networks
+            .iter()
+            .find(|network| connected_path.as_deref() == Some(network.path.as_str()))
+            .cloned();
+
+        let state = wifi_state(scanning, raw_state.as_str(), connected_network.as_ref());
+
+        Ok(WifiStatus { state, networks })
+    }
+
+    async fn wait_for_scan_completion(&self, station: &IwdStationProxy<'_>) -> io::Result<()> {
+        let deadline = tokio::time::Instant::now() + SCAN_COMPLETE_TIMEOUT;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for iwd scan completion",
+                ));
+            }
+
+            if !property(&station.scanning().await, "scanning")? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl WifiBackend for IwdWifiBackend {
+    async fn status(&self) -> io::Result<WifiStatus> {
+        self.status().await
+    }
+
+    async fn scan(&self) -> io::Result<WifiStatus> {
+        let station_path = self.primary_station_path().await?;
+        let station = self.station_proxy(station_path.as_str()).await?;
+        station
+            .scan()
+            .await
+            .map_err(|error| io::Error::other(format!("start iwd scan: {error}")))?;
+        self.wait_for_scan_completion(&station).await?;
+        self.status().await
+    }
+
+    async fn connect(&self, ssid: &str, passphrase: Option<&str>) -> io::Result<WifiStatus> {
+        if ssid.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ssid must not be empty",
+            ));
+        }
+
+        let mut status = self.status().await?;
+        if !status.networks.iter().any(|network| network.ssid == ssid) {
+            self.scan().await?;
+            status = self.status().await?;
+        }
+
+        let network = status
+            .networks
+            .iter()
+            .find(|network| network.ssid == ssid)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("iwd does not currently know network {ssid}"),
+                )
+            })?
+            .clone();
+
+        if let Some(passphrase) = passphrase {
+            self.credentials
+                .lock()
+                .await
+                .insert(network.path.clone(), passphrase.to_string());
+        }
+
+        validate_connect_security(&network, passphrase)?;
+
+        let proxy = self.network_proxy(&network.path).await?;
+        let result = proxy
+            .connect()
+            .await
+            .map_err(|error| io::Error::other(format!("connect to {ssid}: {error}")));
+        self.credentials.lock().await.remove(&network.path);
+        result?;
+        self.status().await
+    }
+
+    async fn disconnect(&self) -> io::Result<WifiStatus> {
+        let station_path = self.primary_station_path().await?;
+        let station = self.station_proxy(station_path.as_str()).await?;
+        station
+            .disconnect()
+            .await
+            .map_err(|error| io::Error::other(format!("disconnect iwd station: {error}")))?;
+        self.status().await
+    }
+
+    async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()> {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(IWD_SERVICE)
+            .interface("org.freedesktop.DBus.Properties")
+            .member("PropertiesChanged")
+            .build()
+            .map_err(|error| io::Error::other(format!("build iwd match rule: {error}")))?;
+        let mut messages =
+            MessageStream::for_match_rule(rule, &self.connection, NonZeroUsize::new(64))
+                .await
+                .map_err(|error| io::Error::other(format!("watch iwd properties: {error}")))?;
+
+        tokio::spawn(async move {
+            while let Some(message) = messages.next().await {
+                if message.is_err() {
+                    continue;
+                }
+                if events.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(())
+    }
+}
+
+fn validate_connect_security(network: &WifiNetwork, passphrase: Option<&str>) -> io::Result<()> {
+    match network.security {
+        WifiSecurity::Open => Ok(()),
+        WifiSecurity::Psk => {
+            if passphrase.is_some() || network.known {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "passphrase required",
+                ))
+            }
+        }
+        WifiSecurity::Wep | WifiSecurity::Wpa8021x => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported iwd network security: {:?}", network.security),
+        )),
+    }
+}
+
+fn wifi_state(
+    scanning: bool,
+    raw_state: &str,
+    connected_network: Option<&WifiNetwork>,
+) -> WifiState {
+    if scanning {
+        return WifiState::Scanning;
+    }
+
+    match raw_state {
+        "connected" | "roaming" => WifiState::Connected {
+            ssid: connected_network
+                .map(|network| network.ssid.clone())
+                .unwrap_or_default(),
+            portal: PortalState::None,
+            signal: connected_network.map(|network| network.signal).unwrap_or(0),
+        },
+        "connecting" | "disconnecting" => WifiState::Connecting,
+        _ => WifiState::Disconnected,
+    }
+}
+
+fn signal_percent(signal: i16) -> u8 {
+    let clamped = signal.clamp(-10_000, 0);
+    let percent = (clamped + 10_000) / 100;
+    percent.clamp(0, 100) as u8
+}
+
+fn property<T>(value: &Result<T, zbus::Error>, kind: &str) -> io::Result<T>
+where
+    T: Clone,
+{
+    value
+        .clone()
+        .map_err(|error| io::Error::other(format!("read iwd {kind}: {error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_strength_is_scaled_from_iwd_units() {
+        assert_eq!(signal_percent(0), 100);
+        assert_eq!(signal_percent(-2_500), 75);
+        assert_eq!(signal_percent(-5_000), 50);
+        assert_eq!(signal_percent(-10_000), 0);
+    }
+
+    fn connected_network(signal: u8) -> WifiNetwork {
+        WifiNetwork {
+            path: "/net/connman/iwd/phy0/1/open".to_string(),
+            ssid: "home".to_string(),
+            security: WifiSecurity::Open,
+            signal,
+            known: true,
+            connected: true,
+        }
+    }
+
+    #[test]
+    fn iwd_connected_state_is_mapped_to_connected_wifi_state() {
+        let connected = connected_network(82);
+        assert_eq!(
+            wifi_state(false, "connected", Some(&connected)),
+            WifiState::Connected {
+                ssid: "home".to_string(),
+                portal: PortalState::None,
+                signal: 82,
+            }
+        );
+    }
+
+    #[test]
+    fn iwd_roaming_is_still_the_connected_network() {
+        let connected = connected_network(55);
+        assert_eq!(
+            wifi_state(false, "roaming", Some(&connected)),
+            WifiState::Connected {
+                ssid: "home".to_string(),
+                portal: PortalState::None,
+                signal: 55,
+            }
+        );
+    }
+
+    #[test]
+    fn iwd_connecting_state_is_mapped_without_connection_details() {
+        assert_eq!(wifi_state(false, "connecting", None), WifiState::Connecting);
+    }
+
+    #[test]
+    fn scanning_overrides_the_station_state() {
+        let connected = connected_network(80);
+        assert_eq!(
+            wifi_state(true, "connected", Some(&connected)),
+            WifiState::Scanning
+        );
+    }
+
+    #[test]
+    fn iwd_disconnected_state_is_mapped() {
+        assert_eq!(
+            wifi_state(false, "disconnected", None),
+            WifiState::Disconnected
+        );
+    }
+
+    fn network(security: WifiSecurity, known: bool) -> WifiNetwork {
+        WifiNetwork {
+            path: "/net/connman/iwd/phy0/1/test".to_string(),
+            ssid: "test".to_string(),
+            security,
+            signal: 50,
+            known,
+            connected: false,
+        }
+    }
+
+    #[test]
+    fn open_networks_do_not_require_a_credential() {
+        validate_connect_security(&network(WifiSecurity::Open, false), None)
+            .expect("open networks do not need a passphrase");
+    }
+
+    #[test]
+    fn known_psk_networks_do_not_require_a_credential() {
+        validate_connect_security(&network(WifiSecurity::Psk, true), None)
+            .expect("iwd already has the stored passphrase");
+    }
+
+    #[test]
+    fn unknown_psk_networks_require_a_credential() {
+        let error = validate_connect_security(&network(WifiSecurity::Psk, false), None)
+            .expect_err("unknown PSK needs a passphrase");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "passphrase required");
+    }
+
+    #[test]
+    fn supplied_psk_passphrases_are_accepted() {
+        validate_connect_security(&network(WifiSecurity::Psk, false), Some("secret"))
+            .expect("supplied passphrase is accepted");
+    }
+
+    #[test]
+    fn wep_and_8021x_are_unsupported() {
+        for security in [WifiSecurity::Wep, WifiSecurity::Wpa8021x] {
+            let error = validate_connect_security(&network(security, false), Some("secret"))
+                .expect_err("unsupported security");
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+    }
+
+    #[test]
+    fn invalid_signal_strength_is_clamped() {
+        assert_eq!(signal_percent(100), 100);
+        assert_eq!(signal_percent(-20_000), 0);
+    }
+}
