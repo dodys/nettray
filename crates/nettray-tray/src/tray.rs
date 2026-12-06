@@ -2,7 +2,7 @@
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, Status, ToolTip, Tray};
 use nettray_core::state::StateSnapshot;
-use nettray_core::types::{AirplaneModeState, NettrayState, WifiNetwork, WifiState};
+use nettray_core::types::{AirplaneModeState, NettrayState, VpnState, WifiNetwork, WifiState};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::icons;
@@ -20,6 +20,10 @@ pub enum Action {
     Wired {
         interfaces: Vec<String>,
         enabled: bool,
+    },
+    VpnToggle {
+        profile: String,
+        up: bool,
     },
     Quit,
 }
@@ -150,6 +154,40 @@ impl TrayState {
         )
     }
 
+    /// VPN profile levers: one entry per profile in the config directory,
+    /// flipping it up or down.
+    fn vpn_submenu(&self) -> MenuItem<Self> {
+        let mut profiles: Vec<(String, bool)> = self
+            .state()
+            .vpns
+            .iter()
+            .map(|vpn| match vpn {
+                VpnState::Up { profile, .. } => (profile.clone(), true),
+                VpnState::Down { profile } => (profile.clone(), false),
+            })
+            .collect();
+        profiles.sort();
+
+        let items: Vec<MenuItem<Self>> = profiles
+            .into_iter()
+            .map(|(profile, up)| {
+                self.action_item(
+                    &view::lever_label(&profile, up),
+                    self.daemon_connected,
+                    Action::VpnToggle { profile, up: !up },
+                )
+            })
+            .collect();
+
+        SubMenu {
+            label: "VPN".to_string(),
+            enabled: self.daemon_connected && !items.is_empty(),
+            submenu: items,
+            ..Default::default()
+        }
+        .into()
+    }
+
     /// The menu has a fixed structure: the same items always exist in the
     /// same order, only enabled/disabled and labels change. Some SNI hosts
     /// (ironbar among them) mis-apply structural menu updates, so nothing is
@@ -159,6 +197,7 @@ impl TrayState {
             self.wifi_submenu(),
             self.wifi_lever(),
             self.wired_lever(),
+            self.vpn_submenu(),
             self.airplane_lever(),
             self.action_item("Quit", true, Action::Quit),
         ]
@@ -273,12 +312,13 @@ mod tests {
         wired: Option<bool>,
         connected: bool,
     ) -> (TrayState, tokio::sync::mpsc::UnboundedReceiver<Action>) {
-        test_tray_with_power(networks, wired, true, connected)
+        test_tray_with_power(networks, wired, Vec::new(), true, connected)
     }
 
     fn test_tray_with_power(
         networks: Vec<WifiNetwork>,
         wired: Option<bool>,
+        vpns: Vec<VpnState>,
         powered: bool,
         connected: bool,
     ) -> (TrayState, tokio::sync::mpsc::UnboundedReceiver<Action>) {
@@ -286,6 +326,7 @@ mod tests {
         let mut state = NettrayState {
             wifi_networks: networks,
             wifi_powered: powered,
+            vpns,
             ..Default::default()
         };
         if let Some(online) = wired {
@@ -371,6 +412,7 @@ mod tests {
                 "Wi-Fi networkssubmenu",
                 "Wi-Fi: Off ○──",
                 "Wired: On  ──●",
+                "VPNsubmenu",
                 "Airplane mode: Off ○──",
                 "Quit"
             ]
@@ -391,9 +433,9 @@ mod tests {
             })
             .collect();
 
-        // Submenu, Wi-Fi lever, Wired lever, Airplane lever — all disabled;
-        // Quit stays enabled.
-        assert_eq!(enabled_flags, [false, false, false, false, true]);
+        // Submenu, Wi-Fi lever, Wired lever, VPN submenu, Airplane lever —
+        // all disabled (the VPN submenu has no profiles); Quit stays enabled.
+        assert_eq!(enabled_flags, [false, false, false, false, false, true]);
     }
 
     #[test]
@@ -426,7 +468,7 @@ mod tests {
         };
         assert!(!scan_enabled(&tray), "disabled while scanning");
 
-        let (tray, _actions) = test_tray_with_power(Vec::new(), None, false, true);
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, Vec::new(), false, true);
         assert!(!scan_enabled(&tray), "disabled while the radio is off");
     }
 
@@ -486,8 +528,8 @@ mod tests {
         click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
         assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
 
-        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, false, true);
-        let mut target = test_tray_with_power(Vec::new(), None, false, true).0;
+        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, Vec::new(), false, true);
+        let mut target = test_tray_with_power(Vec::new(), None, Vec::new(), false, true).0;
         click(tray.build_menu(), "Wi-Fi: Off ○──", &mut target);
         assert!(matches!(actions.try_recv(), Ok(Action::Autoconnect)));
     }
@@ -563,7 +605,7 @@ mod tests {
 
     #[test]
     fn tooltip_reports_radio_off_state() {
-        let (tray, _actions) = test_tray_with_power(Vec::new(), None, false, true);
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, Vec::new(), false, true);
         let tooltip = tray.tool_tip();
         assert!(tooltip.description.contains("Wi-Fi: radio off"));
     }
@@ -574,6 +616,88 @@ mod tests {
         // The icon name is an absolute PNG path from the embedded theme.
         assert!(tray.icon_name().ends_with("nettray-offline.png"));
         assert_pixmaps_equal(tray.icon_pixmap(), icons::icons(view::Glyph::Offline));
+    }
+
+    #[test]
+    fn vpn_submenu_lists_profiles_with_lever_positions() {
+        let vpns = vec![
+            VpnState::Down {
+                profile: "office".to_string(),
+            },
+            VpnState::Up {
+                profile: "home".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            },
+        ];
+        let (tray, _actions) = test_tray_with_power(Vec::new(), None, vpns, true, true);
+
+        let vpn_labels = labels(&vpn_submenu(tray.build_menu()));
+        assert_eq!(vpn_labels, ["home: On  ──●", "office: Off ○──"]);
+    }
+
+    #[test]
+    fn vpn_levers_queue_toggle_actions() {
+        let vpns = vec![
+            VpnState::Down {
+                profile: "office".to_string(),
+            },
+            VpnState::Up {
+                profile: "home".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            },
+        ];
+        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, vpns, true, true);
+        let mut target = test_tray_with_power(
+            Vec::new(),
+            None,
+            vec![
+                VpnState::Down {
+                    profile: "office".to_string(),
+                },
+                VpnState::Up {
+                    profile: "home".to_string(),
+                    kind: nettray_core::types::VpnKind::WireGuard,
+                },
+            ],
+            true,
+            true,
+        )
+        .0;
+        click(tray.build_menu(), "home: On  ──●", &mut target);
+        click(tray.build_menu(), "office: Off ○──", &mut target);
+
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::VpnToggle { ref profile, up: false }) if profile == "home"
+        ));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::VpnToggle { ref profile, up: true }) if profile == "office"
+        ));
+    }
+
+    #[test]
+    fn vpn_submenu_is_hidden_when_there_are_no_profiles() {
+        let (tray, _actions) = test_tray(Vec::new(), None, true);
+        let submenu = tray
+            .build_menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == "VPN" => Some(submenu),
+                _ => None,
+            })
+            .expect("vpn submenu is always present for a stable structure");
+        assert!(!submenu.enabled, "no profiles: nothing to toggle");
+        assert!(submenu.submenu.is_empty());
+    }
+
+    fn vpn_submenu(menu: Vec<MenuItem<TrayState>>) -> Vec<MenuItem<TrayState>> {
+        menu.into_iter()
+            .find_map(|item| match item {
+                MenuItem::SubMenu(submenu) if submenu.label == "VPN" => Some(submenu.submenu),
+                _ => None,
+            })
+            .expect("vpn networks submenu")
     }
 
     #[test]

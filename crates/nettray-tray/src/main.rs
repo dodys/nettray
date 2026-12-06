@@ -25,6 +25,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(60);
 const AUTOCONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// vpn.up waits for the openvpn management handshake (up to 15s); vpn.down
+/// grants SIGTERM a 5s grace. One generous timeout covers both.
+const VPN_TIMEOUT: Duration = Duration::from_secs(20);
 const STARTUP_STATE_TIMEOUT: Duration = Duration::from_secs(3);
 const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(10);
@@ -157,6 +160,45 @@ async fn state_updater(
     }
 }
 
+/// Toggles a VPN profile, prompting for credentials when the daemon
+/// reports the profile requires authentication.
+async fn vpn_toggle(client: &Client, profile: &str, up: bool) {
+    let method = if up { "vpn.up" } else { "vpn.down" };
+    log::info!("tray action: {method} profile={profile}");
+
+    let request = Request::new(method, serde_json::json!({ "profile": profile }));
+    let result = match client.request(request, VPN_TIMEOUT).await {
+        Ok(response) => Ok(response),
+        Err(error) if up && error.is_daemon_code("credential_required") => {
+            // Auth profile: ask via dialog, then retry with credentials.
+            match passphrase::prompt_credentials(profile).await {
+                Ok((username, password)) => {
+                    log::info!("tray action: {method} with credentials");
+                    let request = Request::new(
+                        method,
+                        serde_json::json!({
+                            "profile": profile,
+                            "username": username,
+                            "password": password,
+                        }),
+                    );
+                    client.request(request, VPN_TIMEOUT).await
+                }
+                Err(error) => {
+                    log::warn!("vpn credential prompt failed: {error}");
+                    return;
+                }
+            }
+        }
+        Err(error) => Err(error),
+    };
+
+    match result {
+        Ok(_) => log::info!("{method} ok"),
+        Err(error) => log::warn!("{method} failed: {error}"),
+    }
+}
+
 /// Performs menu actions over the daemon socket, one connection per request.
 async fn action_worker(
     socket_path: PathBuf,
@@ -167,6 +209,9 @@ async fn action_worker(
 
     while let Some(action) = actions_rx.recv().await {
         match action {
+            Action::VpnToggle { profile, up } => {
+                vpn_toggle(&client, &profile, up).await;
+            }
             Action::Quit => {
                 log::info!("tray action: quit");
                 let _ = quit_tx.send(());

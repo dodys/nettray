@@ -167,6 +167,7 @@ mod tests {
                     "wifi_networks": [],
                     "wifi_powered": true,
                     "wired": { "interfaces": [] },
+                    "vpns": [],
                     "airplane": "Off"
                 }
             }
