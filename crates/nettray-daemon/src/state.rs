@@ -14,6 +14,7 @@ use crate::backends::openvpn::OpenvpnBackend;
 use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
 use crate::backends::wired::WiredBackend;
+use crate::backends::wireguard::WireguardBackend;
 
 pub(crate) type SharedDaemonState = Arc<Mutex<DaemonState>>;
 
@@ -38,6 +39,7 @@ impl DaemonState {
         let wired = WiredBackend::new(&config.wired).await?;
         let vpn = VpnRegistry::new(vec![
             Box::new(OpenvpnBackend::new(config.openvpn.config_dir.clone())),
+            Box::new(WireguardBackend::new(config.wireguard.config_dir.clone())),
         ]);
         // Re-attach to tunnels still running from a previous lifetime, so
         // the first published state already shows them up.

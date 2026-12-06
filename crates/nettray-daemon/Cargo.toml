@@ -18,3 +18,4 @@ zbus = { version = "6.3", default-features = false, features = ["tokio", "proxy"
 rtnetlink = "0.21"
 futures-util = "0.3"
 netlink-packet-route = "0.30"
+defguard_wireguard_rs = { workspace = true }
