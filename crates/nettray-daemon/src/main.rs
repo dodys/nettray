@@ -25,7 +25,7 @@ async fn main() -> Result<(), DaemonError> {
     let config = load_config()?;
 
     let listener = socket::get_listener()?;
-    let mut daemon_state = DaemonState::new(&config.wired).await?;
+    let mut daemon_state = DaemonState::new(&config).await?;
     daemon_state.refresh_state().await?;
     let daemon_state = Arc::new(Mutex::new(daemon_state));
 
@@ -35,6 +35,10 @@ async fn main() -> Result<(), DaemonError> {
 
     if let Err(error) = DaemonState::spawn_wifi_monitor(&daemon_state).await {
         log::warn!("wifi event monitoring unavailable: {error}");
+    }
+
+    if let Err(error) = DaemonState::spawn_vpn_monitor(&daemon_state).await {
+        log::warn!("vpn event monitoring unavailable: {error}");
     }
 
     log::info!("Nettray-daemon ready");

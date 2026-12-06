@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use nettray_core::config::WiredConfig;
+use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateHub;
-use nettray_core::types::{AirplaneModeState, NettrayState, WifiStatus, WiredState};
+use nettray_core::types::{AirplaneModeState, NettrayState, VpnState, WifiStatus, WiredState};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use nettray_core::state::StateSnapshot;
 
 use crate::actions::airplane::AirplaneMode;
+use crate::backends::openvpn::OpenvpnBackend;
+use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
 use crate::backends::wired::WiredBackend;
 
@@ -21,6 +23,7 @@ pub(crate) struct DaemonState {
     airplane: AirplaneMode,
     wifi: Box<dyn WifiBackend>,
     wired: WiredBackend,
+    vpn: Box<dyn VpnBackend>,
 }
 
 impl DaemonState {
@@ -28,11 +31,19 @@ impl DaemonState {
         self.events.subscribe()
     }
 
-    pub(crate) async fn new(wired: &WiredConfig) -> Result<Self, std::io::Error> {
+    pub(crate) async fn new(config: &Config) -> Result<Self, std::io::Error> {
         let airplane = AirplaneMode::new()?;
         airplane.restore()?;
         let wifi = IwdWifiBackend::new().await?;
-        let wired = WiredBackend::new(wired).await?;
+        let wired = WiredBackend::new(&config.wired).await?;
+        let vpn = VpnRegistry::new(vec![
+            Box::new(OpenvpnBackend::new(config.openvpn.config_dir.clone())),
+        ]);
+        // Re-attach to tunnels still running from a previous lifetime, so
+        // the first published state already shows them up.
+        if let Err(error) = vpn.adopt_orphans().await {
+            log::warn!("vpn adoption failed: {error}");
+        }
         let state = NettrayState::default();
 
         Ok(Self {
@@ -41,6 +52,7 @@ impl DaemonState {
             airplane,
             wifi: Box::new(wifi),
             wired,
+            vpn: Box::new(vpn),
         })
     }
 
@@ -48,6 +60,7 @@ impl DaemonState {
         self.refresh_wifi().await?;
         self.refresh_airplane().await?;
         self.refresh_wired().await?;
+        self.refresh_vpns().await?;
         self.publish_state();
         Ok(())
     }
@@ -74,6 +87,12 @@ impl DaemonState {
         let wired = self.wired.get_state_async().await?;
         self.state.wired = wired.clone();
         Ok(wired)
+    }
+
+    async fn refresh_vpns(&mut self) -> Result<Vec<VpnState>, std::io::Error> {
+        let vpns = self.vpn.status().await?;
+        self.state.vpns = vpns.clone();
+        Ok(vpns)
     }
 
     fn publish_state(&mut self) {
@@ -123,6 +142,24 @@ impl DaemonState {
                 match daemon.refresh_wifi().await {
                     Ok(_) => daemon.publish_state(),
                     Err(error) => log::warn!("wifi refresh failed: {error}"),
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    pub(crate) async fn spawn_vpn_monitor(state: &SharedDaemonState) -> Result<(), std::io::Error> {
+        let (events, mut updates) = mpsc::unbounded_channel();
+        state.lock().await.vpn.spawn_state_monitor(events).await?;
+
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            while updates.recv().await.is_some() {
+                let mut daemon = state.lock().await;
+                match daemon.refresh_vpns().await {
+                    Ok(_) => daemon.publish_state(),
+                    Err(error) => log::warn!("vpn refresh failed: {error}"),
                 }
             }
         });
@@ -241,6 +278,75 @@ impl DaemonState {
                     Response::error(req.id, wifi_error_code(&error), error.to_string())
                 }
             },
+            "vpn.status" => match self.refresh_vpns().await {
+                Ok(vpns) => {
+                    self.publish_state();
+                    match serde_json::to_value(&vpns) {
+                        Ok(value) => Response::success(req.id, value),
+                        Err(error) => {
+                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::error!("vpn.status failed: {}", error);
+                    Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                }
+            },
+            "vpn.up" | "vpn.down" => {
+                let up = req.method == "vpn.up";
+                let Some(profile) = req.params.get("profile").and_then(|value| value.as_str())
+                else {
+                    return Response::error(
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        "profile parameter is required".to_string(),
+                    );
+                };
+                let action = if up { "vpn.up" } else { "vpn.down" };
+                log::info!("{action} called with profile={}", profile);
+                let credentials = match (
+                    req.params.get("username").and_then(|value| value.as_str()),
+                    req.params.get("password").and_then(|value| value.as_str()),
+                ) {
+                    (Some(username), Some(password)) => Some(VpnCredentials {
+                        username: username.to_string(),
+                        password: password.to_string(),
+                    }),
+                    _ => None,
+                };
+                let result = if up {
+                    self.vpn.up(profile, credentials.as_ref()).await
+                } else {
+                    self.vpn.down(profile).await
+                };
+                match result {
+                    Ok(_) => {
+                        let vpns = match self.refresh_vpns().await {
+                            Ok(vpns) => vpns,
+                            Err(error) => {
+                                log::error!("{action} state refresh failed: {}", error);
+                                return Response::error(
+                                    req.id,
+                                    ErrorCode::InternalError,
+                                    error.to_string(),
+                                );
+                            }
+                        };
+                        self.publish_state();
+                        match serde_json::to_value(&vpns) {
+                            Ok(value) => Response::success(req.id, value),
+                            Err(error) => {
+                                Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("{action} failed: {}", error);
+                        Response::error(req.id, vpn_error_code(&error), error.to_string())
+                    }
+                }
+            }
             "state.get" => match self.refresh_state().await {
                 Ok(()) => {
                     let snapshot = self.events.current();
@@ -379,6 +485,15 @@ fn wifi_error_code(error: &std::io::Error) -> ErrorCode {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
         std::io::ErrorKind::Unsupported => ErrorCode::UnsupportedSecurity,
+        _ => ErrorCode::InternalError,
+    }
+}
+
+fn vpn_error_code(error: &std::io::Error) -> ErrorCode {
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => ErrorCode::InvalidParams,
+        std::io::ErrorKind::InvalidData => ErrorCode::InvalidParams,
+        std::io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
         _ => ErrorCode::InternalError,
     }
 }
