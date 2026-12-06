@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pub mod config;
 pub mod framing;
+pub mod ifname;
 pub mod ipc;
 pub mod rfkill;
 pub mod state;
