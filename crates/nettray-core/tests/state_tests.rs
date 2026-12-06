@@ -6,6 +6,7 @@ fn state_with_wired(wired: WiredState) -> NettrayState {
     NettrayState {
         wifi: WifiState::Disconnected,
         wifi_networks: Vec::new(),
+        wifi_powered: true,
         wired,
         airplane: AirplaneModeState::Off,
     }

@@ -30,6 +30,8 @@ pub struct WifiNetwork {
 pub struct WifiStatus {
     pub state: WifiState,
     pub networks: Vec<WifiNetwork>,
+    /// Whether the Wi-Fi radio is powered on (iwd adapter power).
+    pub powered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub enum AirplaneModeState {
 pub struct NettrayState {
     pub wifi: WifiState,
     pub wifi_networks: Vec<WifiNetwork>,
+    pub wifi_powered: bool,
     pub wired: WiredState,
     pub airplane: AirplaneModeState,
 }
@@ -79,6 +82,7 @@ impl Default for NettrayState {
         Self {
             wifi: WifiState::Disconnected,
             wifi_networks: Vec::new(),
+            wifi_powered: true,
             wired: WiredState::default(),
             airplane: AirplaneModeState::Off,
         }
