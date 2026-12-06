@@ -6,6 +6,7 @@ pub mod ipc;
 pub mod rfkill;
 pub mod state;
 pub mod types;
+pub mod wg_config;
 
 pub use config::Config;
 pub use framing::IpcFramed;
