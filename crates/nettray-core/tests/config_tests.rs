@@ -4,6 +4,7 @@ use nettray_core::config::Config;
 #[test]
 fn empty_configuration_uses_safe_defaults() {
     let config: Config = toml::from_str("").unwrap();
+    assert_eq!(config.wireguard.config_dir, "/etc/wireguard");
     assert_eq!(config.openvpn.config_dir, "/etc/openvpn/client");
     assert!(config.wired.interfaces.is_empty());
 }

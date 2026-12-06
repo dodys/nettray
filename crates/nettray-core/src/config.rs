@@ -6,6 +6,8 @@ pub struct Config {
     #[serde(default)]
     pub wired: WiredConfig,
     #[serde(default)]
+    pub wireguard: WireguardConfig,
+    #[serde(default)]
     pub openvpn: OpenvpnConfig,
 }
 
@@ -13,6 +15,20 @@ pub struct Config {
 pub struct WiredConfig {
     #[serde(default)]
     pub interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WireguardConfig {
+    #[serde(default = "default_wireguard_dir")]
+    pub config_dir: String,
+}
+
+impl Default for WireguardConfig {
+    fn default() -> Self {
+        Self {
+            config_dir: default_wireguard_dir(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,6 +43,10 @@ impl Default for OpenvpnConfig {
             config_dir: default_openvpn_dir(),
         }
     }
+}
+
+fn default_wireguard_dir() -> String {
+    "/etc/wireguard".into()
 }
 
 fn default_openvpn_dir() -> String {
