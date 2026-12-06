@@ -63,6 +63,18 @@ pub struct WiredState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VpnKind {
+    WireGuard,
+    OpenVPN,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum VpnState {
+    Down { profile: String },
+    Up { profile: String, kind: VpnKind },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AirplaneModeState {
     Off,
     On { was_blocked_before: bool },
@@ -74,6 +86,7 @@ pub struct NettrayState {
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_powered: bool,
     pub wired: WiredState,
+    pub vpns: Vec<VpnState>,
     pub airplane: AirplaneModeState,
 }
 
@@ -84,6 +97,7 @@ impl Default for NettrayState {
             wifi_networks: Vec::new(),
             wifi_powered: true,
             wired: WiredState::default(),
+            vpns: Vec::new(),
             airplane: AirplaneModeState::Off,
         }
     }
