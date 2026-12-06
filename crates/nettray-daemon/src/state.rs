@@ -44,10 +44,15 @@ impl DaemonState {
         Ok(())
     }
 
+    fn apply_wifi_status(&mut self, status: &WifiStatus) {
+        self.state.wifi = status.state.clone();
+        self.state.wifi_networks = status.networks.clone();
+        self.state.wifi_powered = status.powered;
+    }
+
     async fn refresh_wifi(&mut self) -> Result<WifiStatus, std::io::Error> {
         let wifi = self.wifi.status().await?;
-        self.state.wifi = wifi.state.clone();
-        self.state.wifi_networks = wifi.networks.clone();
+        self.apply_wifi_status(&wifi);
         Ok(wifi)
     }
 
@@ -97,8 +102,7 @@ impl DaemonState {
             ),
             "wifi.scan" => match self.wifi.scan().await {
                 Ok(status) => {
-                    self.state.wifi = status.state.clone();
-                    self.state.wifi_networks = status.networks.clone();
+                    self.apply_wifi_status(&status);
                     self.publish_state();
                     match serde_json::to_value(&status) {
                         Ok(value) => Response::success(req.id, value),
@@ -124,8 +128,7 @@ impl DaemonState {
                 log::info!("wifi.connect called with ssid={}", ssid);
                 match self.wifi.connect(ssid, passphrase).await {
                     Ok(status) => {
-                        self.state.wifi = status.state.clone();
-                        self.state.wifi_networks = status.networks.clone();
+                        self.apply_wifi_status(&status);
                         self.publish_state();
                         match serde_json::to_value(&status) {
                             Ok(value) => Response::success(req.id, value),
@@ -142,8 +145,7 @@ impl DaemonState {
             }
             "wifi.disconnect" => match self.wifi.disconnect().await {
                 Ok(status) => {
-                    self.state.wifi = status.state.clone();
-                    self.state.wifi_networks = status.networks.clone();
+                    self.apply_wifi_status(&status);
                     self.publish_state();
                     match serde_json::to_value(&status) {
                         Ok(value) => Response::success(req.id, value),
@@ -155,6 +157,49 @@ impl DaemonState {
                 Err(error) => {
                     log::error!("wifi.disconnect failed: {}", error);
                     Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                }
+            },
+            "wifi.power" => {
+                let Some(enabled) = req.params.get("enabled").and_then(|value| value.as_bool())
+                else {
+                    return Response::error(
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        "enabled parameter is required (boolean)".to_string(),
+                    );
+                };
+                log::info!("wifi.power called with enabled={}", enabled);
+                match self.wifi.set_powered(enabled).await {
+                    Ok(status) => {
+                        self.apply_wifi_status(&status);
+                        self.publish_state();
+                        match serde_json::to_value(&status) {
+                            Ok(value) => Response::success(req.id, value),
+                            Err(error) => {
+                                Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("wifi.power failed: {}", error);
+                        Response::error(req.id, wifi_error_code(&error), error.to_string())
+                    }
+                }
+            }
+            "wifi.autoconnect" => match self.wifi.autoconnect().await {
+                Ok(status) => {
+                    self.apply_wifi_status(&status);
+                    self.publish_state();
+                    match serde_json::to_value(&status) {
+                        Ok(value) => Response::success(req.id, value),
+                        Err(error) => {
+                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::error!("wifi.autoconnect failed: {}", error);
+                    Response::error(req.id, wifi_error_code(&error), error.to_string())
                 }
             },
             "state.get" => match self.refresh_state().await {

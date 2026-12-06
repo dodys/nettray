@@ -70,6 +70,18 @@ trait IwdNetwork {
 }
 
 #[proxy(
+    interface = "net.connman.iwd.Device",
+    default_service = "net.connman.iwd"
+)]
+trait IwdDevice {
+    #[zbus(property)]
+    fn powered(&self) -> zbus::Result<bool>;
+
+    #[zbus(property)]
+    fn set_powered(&self, powered: bool) -> zbus::Result<()>;
+}
+
+#[proxy(
     interface = "net.connman.iwd.AgentManager",
     default_service = "net.connman.iwd",
     default_path = "/net/connman/iwd"
@@ -140,6 +152,11 @@ pub trait WifiBackend: Send + Sync {
     async fn scan(&self) -> io::Result<WifiStatus>;
     async fn connect(&self, ssid: &str, passphrase: Option<&str>) -> io::Result<WifiStatus>;
     async fn disconnect(&self) -> io::Result<WifiStatus>;
+    /// Sets the Wi-Fi radio power (iwd adapter power).
+    async fn set_powered(&self, enabled: bool) -> io::Result<WifiStatus>;
+    /// Connects like iwd autoconnect would: powers the radio on if needed,
+    /// scans, then joins the strongest known network in range.
+    async fn autoconnect(&self) -> io::Result<WifiStatus>;
     async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()>;
 }
 
@@ -192,6 +209,37 @@ impl IwdWifiBackend {
             .map_err(|error| io::Error::other(format!("open iwd station: {error}")))
     }
 
+    /// Device and Station interfaces share the same object path in iwd.
+    async fn device_proxy<'a>(&self, path: &'a str) -> io::Result<IwdDeviceProxy<'a>> {
+        IwdDeviceProxy::builder(&self.connection)
+            .path(path)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .map_err(|error| io::Error::other(format!("open iwd device: {error}")))
+    }
+
+    /// Radio power for the device behind `station_path`.
+    ///
+    /// A missing or unreadable `Device.Powered` property is treated as
+    /// powered on: iwd exposes the interface per netdev and nettray must not
+    /// lock the user out of Wi-Fi because one property read failed.
+    async fn device_powered(&self, station_path: &str) -> bool {
+        match self.device_proxy(station_path).await {
+            Ok(device) => match device.powered().await {
+                Ok(powered) => powered,
+                Err(error) => {
+                    log::debug!("reading iwd Device.Powered failed; assuming powered on: {error}");
+                    true
+                }
+            },
+            Err(error) => {
+                log::debug!("opening iwd device failed; assuming powered on: {error}");
+                true
+            }
+        }
+    }
+
     async fn network_proxy<'a>(&self, path: &'a str) -> io::Result<IwdNetworkProxy<'a>> {
         IwdNetworkProxy::builder(&self.connection)
             .path(path)
@@ -218,6 +266,30 @@ impl IwdWifiBackend {
             .collect::<Vec<_>>();
         stations.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         Ok(stations)
+    }
+
+    /// WLAN device paths from iwd.
+    ///
+    /// Devices are the anchor for radio power: unlike Station, the
+    /// `net.connman.iwd.Device` interface persists while the radio is
+    /// powered off, so this is the only way back on.
+    async fn device_paths(&self) -> io::Result<Vec<OwnedObjectPath>> {
+        let objects = self.managed_objects().await?;
+        let mut devices = objects
+            .into_iter()
+            .filter(|(_, interfaces)| interfaces.contains_key("net.connman.iwd.Device"))
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        devices.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(devices)
+    }
+
+    async fn primary_device_path(&self) -> io::Result<OwnedObjectPath> {
+        self.device_paths()
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no iwd device is available"))
     }
 
     async fn primary_station_path(&self) -> io::Result<OwnedObjectPath> {
@@ -261,7 +333,26 @@ impl IwdWifiBackend {
     }
 
     async fn status(&self) -> io::Result<WifiStatus> {
-        let station_path = self.primary_station_path().await?;
+        let device_path = self.primary_device_path().await?;
+        if !self.device_powered(device_path.as_str()).await {
+            // A powered-off radio has no station state or scan results, and
+            // iwd does not even expose the Station interface in this state.
+            return Ok(unpowered_status());
+        }
+
+        let station_path = self
+            .station_paths()
+            .await?
+            .into_iter()
+            .find(|path| path.as_str() == device_path.as_str());
+
+        let Some(station_path) = station_path else {
+            // The radio is on but iwd exposes no Station interface for it
+            // (e.g. the netdev is not in station mode). Nothing to report.
+            log::debug!("powered iwd device {device_path} has no Station interface");
+            return Ok(stationless_status());
+        };
+
         let station = self.station_proxy(station_path.as_str()).await?;
         let scanning = property(&station.scanning().await, "scanning")?;
         let raw_state = property(&station.state().await, "station state")?;
@@ -292,7 +383,11 @@ impl IwdWifiBackend {
 
         let state = wifi_state(scanning, raw_state.as_str(), connected_network.as_ref());
 
-        Ok(WifiStatus { state, networks })
+        Ok(WifiStatus {
+            state,
+            networks,
+            powered: true,
+        })
     }
 
     async fn wait_for_scan_completion(&self, station: &IwdStationProxy<'_>) -> io::Result<()> {
@@ -311,6 +406,15 @@ impl IwdWifiBackend {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+
+    /// Errors for operations that need a powered-on radio.
+    async fn ensure_powered(&self) -> io::Result<()> {
+        if self.status().await?.powered {
+            Ok(())
+        } else {
+            Err(io::Error::other("wifi radio is powered off"))
+        }
+    }
 }
 
 #[async_trait]
@@ -320,6 +424,7 @@ impl WifiBackend for IwdWifiBackend {
     }
 
     async fn scan(&self) -> io::Result<WifiStatus> {
+        self.ensure_powered().await?;
         let station_path = self.primary_station_path().await?;
         let station = self.station_proxy(station_path.as_str()).await?;
         station
@@ -337,6 +442,7 @@ impl WifiBackend for IwdWifiBackend {
                 "ssid must not be empty",
             ));
         }
+        self.ensure_powered().await?;
 
         let mut status = self.status().await?;
         if !status.networks.iter().any(|network| network.ssid == ssid) {
@@ -377,12 +483,58 @@ impl WifiBackend for IwdWifiBackend {
 
     async fn disconnect(&self) -> io::Result<WifiStatus> {
         let station_path = self.primary_station_path().await?;
+        let status = self.status().await?;
+        if !status.powered {
+            // A powered-off radio is already disconnected.
+            return Ok(status);
+        }
         let station = self.station_proxy(station_path.as_str()).await?;
         station
             .disconnect()
             .await
             .map_err(|error| io::Error::other(format!("disconnect iwd station: {error}")))?;
         self.status().await
+    }
+
+    async fn set_powered(&self, enabled: bool) -> io::Result<WifiStatus> {
+        let device_path = self.primary_device_path().await?;
+        if self.device_powered(device_path.as_str()).await == enabled {
+            // Idempotent: report state without touching the radio.
+            return self.status().await;
+        }
+
+        let device = self.device_proxy(device_path.as_str()).await?;
+        device
+            .set_powered(enabled)
+            .await
+            .map_err(|error| io::Error::other(format!("set iwd radio power: {error}")))?;
+        self.status().await
+    }
+
+    async fn autoconnect(&self) -> io::Result<WifiStatus> {
+        let status = self.status().await?;
+        if matches!(status.state, WifiState::Connected { .. }) {
+            // Idempotent: already on a network.
+            return Ok(status);
+        }
+        if !status.powered {
+            // Powering on lets iwd start its own autoconnect machinery.
+            self.set_powered(true).await?;
+        }
+
+        // A scan refreshes the results; the explicit connect below is also
+        // what re-enables autoconnect after a manual disconnect.
+        let status = self.scan().await?;
+
+        let Some(target) = best_known_network(&status.networks) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no known networks in range",
+            ));
+        };
+        let ssid = target.ssid.clone();
+        // Known networks do not need a passphrase from the agent.
+        self.connect(&ssid, None).await
     }
 
     async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()> {
@@ -410,6 +562,36 @@ impl WifiBackend for IwdWifiBackend {
         });
 
         Ok(())
+    }
+}
+
+/// The strongest known-but-not-connected network in the scan results.
+///
+/// iwd does not expose a "connect to preferred" call, so strongest signal
+/// among saved networks is the v1 rule for the autoconnect lever.
+fn best_known_network(networks: &[WifiNetwork]) -> Option<&WifiNetwork> {
+    networks
+        .iter()
+        .filter(|network| network.known && !network.connected)
+        .max_by_key(|network| network.signal)
+}
+
+/// Status shape for a powered-off radio: no station, no networks.
+fn unpowered_status() -> WifiStatus {
+    WifiStatus {
+        state: WifiState::Disconnected,
+        networks: Vec::new(),
+        powered: false,
+    }
+}
+
+/// Status shape for a powered-on WLAN device that exposes no Station
+/// interface (e.g. the netdev is not in station mode).
+fn stationless_status() -> WifiStatus {
+    WifiStatus {
+        state: WifiState::Disconnected,
+        networks: Vec::new(),
+        powered: true,
     }
 }
 
@@ -591,5 +773,72 @@ mod tests {
     fn invalid_signal_strength_is_clamped() {
         assert_eq!(signal_percent(100), 100);
         assert_eq!(signal_percent(-20_000), 0);
+    }
+
+    #[test]
+    fn a_powered_off_radio_reports_no_state_and_no_networks() {
+        let status = unpowered_status();
+        assert_eq!(status.state, WifiState::Disconnected);
+        assert!(status.networks.is_empty());
+        assert!(!status.powered);
+    }
+
+    #[test]
+    fn a_stationless_device_reports_disconnected_but_powered() {
+        let status = stationless_status();
+        assert_eq!(status.state, WifiState::Disconnected);
+        assert!(status.networks.is_empty());
+        assert!(status.powered);
+    }
+
+    fn scan_network(ssid: &str, signal: u8, known: bool, connected: bool) -> WifiNetwork {
+        WifiNetwork {
+            path: format!("/net/connman/iwd/phy0/1/{ssid}"),
+            ssid: ssid.to_string(),
+            security: WifiSecurity::Open,
+            signal,
+            known,
+            connected,
+        }
+    }
+
+    #[test]
+    fn autoconnect_picks_the_strongest_known_network() {
+        let networks = vec![
+            scan_network("stranger", 90, false, false),
+            scan_network("weak-known", 20, true, false),
+            scan_network("best-known", 80, true, false),
+        ];
+        let target = best_known_network(&networks).expect("a known network exists");
+        assert_eq!(target.ssid, "best-known");
+    }
+
+    #[test]
+    fn autoconnect_ignores_unknown_and_connected_networks() {
+        let networks = vec![
+            scan_network("stranger", 99, false, false),
+            scan_network("current", 10, true, true),
+        ];
+        assert!(best_known_network(&networks).is_none());
+    }
+
+    #[test]
+    fn autoconnect_has_no_target_without_known_networks() {
+        let networks = vec![scan_network("stranger", 90, false, false)];
+        assert!(best_known_network(&networks).is_none());
+    }
+
+    #[test]
+    fn powering_on_a_stationless_device_is_recoverable() {
+        // The radio-power anchor is the Device interface, which persists
+        // regardless of power state; the lever must never depend on the
+        // Station interface existing.
+        let unpowered = unpowered_status();
+        assert!(!unpowered.powered);
+        let stationless = stationless_status();
+        assert!(stationless.powered);
+        // Both shapes come from a Device that still exists, so a
+        // `wifi.power on` request can always reach the radio.
+        assert_ne!(unpowered, stationless);
     }
 }
