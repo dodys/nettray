@@ -4,6 +4,7 @@ use nettray_core::framing::IpcFramed;
 use nettray_core::ipc::{
     DEFAULT_SOCKET_PATH, ErrorCode, ErrorResponse, IPC_VERSION, Request, Response,
 };
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -45,6 +46,30 @@ enum Commands {
         #[command(subcommand)]
         action: WifiAction,
     },
+    #[command(name = "vpn")]
+    Vpn {
+        #[command(subcommand)]
+        action: VpnAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum VpnAction {
+    /// Bring a VPN profile up
+    Up {
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+        /// Read one username line, then one password (no echo) from stdin
+        #[arg(long)]
+        auth_stdin: bool,
+    },
+    /// Take a VPN profile down
+    Down {
+        #[arg(value_name = "PROFILE")]
+        profile: String,
+    },
+    /// Get VPN profile status
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -423,9 +448,95 @@ async fn main() -> ExitCode {
                 wait,
             } => connect_wifi(ssid, passphrase_stdin, wait).await,
         },
+        Commands::Vpn { action } => match action {
+            VpnAction::Status => {
+                request_exit_code(Request::new("vpn.status", serde_json::Value::Null)).await
+            }
+            VpnAction::Up {
+                profile,
+                auth_stdin,
+            } => vpn_up(&profile, auth_stdin, json).await,
+            VpnAction::Down { profile } => {
+                request_exit_code_with_timeout(
+                    Request::new("vpn.down", serde_json::json!({ "profile": profile })),
+                    Duration::from_secs(30),
+                    json,
+                    render_vpns,
+                )
+                .await
+            }
+        },
     };
 
     ExitCode::from(result as u8)
+}
+
+/// Brings a VPN profile up, prompting for credentials when the daemon
+/// reports the profile requires authentication.
+async fn vpn_up(profile: &str, auth_stdin: bool, json: bool) -> u8 {
+    let mut params = serde_json::json!({ "profile": profile });
+    if auth_stdin {
+        match read_vpn_credentials() {
+            Ok((username, password)) => {
+                params["username"] = serde_json::json!(username);
+                params["password"] = serde_json::json!(password);
+            }
+            Err(error) => {
+                eprintln!("Error: {}", error);
+                return 1;
+            }
+        }
+    }
+
+    let request = Request::new("vpn.up", params);
+    match send_request_with_timeout(request, Duration::from_secs(35)).await {
+        Ok(response) => finish(response, json, render_vpns),
+        Err(CliError::CredentialRequired) => {
+            // Auth profile: prompt and retry with credentials.
+            match read_vpn_credentials() {
+                Ok((username, password)) => {
+                    let request = Request::new(
+                        "vpn.up",
+                        serde_json::json!({
+                            "profile": profile,
+                            "username": username,
+                            "password": password,
+                        }),
+                    );
+                    match send_request_with_timeout(request, Duration::from_secs(35)).await {
+                        Ok(response) => finish(response, json, render_vpns),
+                        Err(error) => print_cli_error(json, &error),
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Error: {}", error);
+                    1
+                }
+            }
+        }
+        Err(error) => print_cli_error(json, &error),
+    }
+}
+
+/// Reads VPN auth credentials: one username line, then one password line
+/// (no echo). Credentials never appear on the command line.
+fn read_vpn_credentials() -> Result<(String, String), std::io::Error> {
+    print!("Username: ");
+    std::io::stdout().flush()?;
+    let mut username = String::new();
+    std::io::stdin().read_line(&mut username)?;
+    let username = username.trim().to_string();
+
+    let password = rpassword::prompt_password("Password: ")?;
+    let password = password.trim().to_string();
+
+    if username.is_empty() || password.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "username and password must not be empty",
+        ));
+    }
+    Ok((username, password))
 }
 
 async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64) -> u8 {
