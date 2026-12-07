@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: MIT
+use nettray_core::types::{
+    AirplaneModeState, NettrayState, PortalState, WifiNetwork, WifiSecurity, WifiState,
+    WiredInterface, WiredState,
+};
+use nettray_core::view::{
+    Glyph, glyph, icon_name, lever_label, network_label, overlay_glyph, overlay_icon_name,
+    security_label, signal_bars, sorted_networks, wifi_status_label, wired_online,
+};
+
+fn network(ssid: &str, signal: u8, connected: bool) -> WifiNetwork {
+    WifiNetwork {
+        path: format!("/net/connman/iwd/0/3/{ssid}"),
+        ssid: ssid.to_string(),
+        security: WifiSecurity::Psk,
+        signal,
+        known: true,
+        connected,
+    }
+}
+
+#[test]
+fn signal_bars_follow_the_documented_thresholds() {
+    assert_eq!(signal_bars(0), "");
+    assert_eq!(signal_bars(10), "");
+    assert_eq!(signal_bars(11), "▂");
+    assert_eq!(signal_bars(30), "▂");
+    assert_eq!(signal_bars(31), "▂▄");
+    assert_eq!(signal_bars(55), "▂▄");
+    assert_eq!(signal_bars(56), "▂▄▆");
+    assert_eq!(signal_bars(80), "▂▄▆");
+    assert_eq!(signal_bars(81), "▂▄▆█");
+    assert_eq!(signal_bars(100), "▂▄▆█");
+}
+
+#[test]
+fn airplane_mode_becomes_an_overlay_not_the_base_icon() {
+    let mut state = NettrayState {
+        wifi: WifiState::Connected {
+            ssid: "test".to_string(),
+            portal: PortalState::None,
+            signal: 90,
+        },
+        airplane: AirplaneModeState::On {
+            was_blocked_before: false,
+        },
+        ..Default::default()
+    };
+
+    assert_eq!(glyph(&state, true), Glyph::Wireless);
+    assert_eq!(icon_name(&state, true), "nettray-wireless");
+    assert_eq!(overlay_glyph(&state), Some(Glyph::Airplane));
+    assert_eq!(overlay_icon_name(&state), "nettray-airplane");
+
+    state.airplane = AirplaneModeState::Off;
+    assert_eq!(overlay_glyph(&state), None);
+    assert_eq!(overlay_icon_name(&state), "");
+}
+
+#[test]
+fn wired_connectivity_beats_the_airplane_overlay_for_the_base_icon() {
+    let state = NettrayState {
+        airplane: AirplaneModeState::On {
+            was_blocked_before: false,
+        },
+        wired: WiredState {
+            interfaces: vec![WiredInterface {
+                index: 2,
+                name: "eth0".to_string(),
+                operational_state: "routable".to_string(),
+                carrier_state: "carrier".to_string(),
+                online_state: "online".to_string(),
+                administrative_state: "configured".to_string(),
+                online: true,
+            }],
+        },
+        ..Default::default()
+    };
+    assert_eq!(glyph(&state, true), Glyph::Wired);
+    assert_eq!(icon_name(&state, true), "nettray-wired");
+    assert_eq!(overlay_glyph(&state), Some(Glyph::Airplane));
+}
+
+
+#[test]
+fn a_disconnected_daemon_shows_the_offline_icon() {
+    let state = NettrayState::default();
+    assert_eq!(icon_name(&state, false), "nettray-offline");
+}
+
+#[test]
+fn status_labels_describe_the_wifi_state() {
+    assert_eq!(
+        wifi_status_label(&WifiState::Disconnected, true),
+        "Wi-Fi: disconnected"
+    );
+    assert_eq!(
+        wifi_status_label(&WifiState::Scanning, true),
+        "Wi-Fi: scanning…"
+    );
+    let connected = WifiState::Connected {
+        ssid: "home".to_string(),
+        portal: PortalState::None,
+        signal: 90,
+    };
+    assert_eq!(
+        wifi_status_label(&connected, true),
+        "Wi-Fi: connected to home ▂▄▆█ (90%)"
+    );
+}
+
+#[test]
+fn a_powered_off_radio_overshadows_the_wifi_state() {
+    let connected = WifiState::Connected {
+        ssid: "home".to_string(),
+        portal: PortalState::None,
+        signal: 90,
+    };
+    assert_eq!(wifi_status_label(&connected, false), "Wi-Fi: radio off");
+}
+
+#[test]
+fn lever_labels_show_the_switch_position() {
+    assert_eq!(lever_label("Wired", true), "Wired: On  ──●");
+    assert_eq!(lever_label("Wired", false), "Wired: Off ○──");
+}
+
+#[test]
+fn network_labels_show_connected_check_and_bars() {
+    assert_eq!(network_label(&network("home", 90, false)), "▂▄▆█ home");
+    assert_eq!(network_label(&network("home", 90, true)), "✓ ▂▄▆█ home");
+    assert_eq!(network_label(&network("weak", 5, false)), "weak");
+}
+
+#[test]
+fn networks_sort_strongest_signal_first() {
+    let sorted = sorted_networks(&[
+        network("weak", 20, false),
+        network("best", 90, false),
+        network("mid", 50, false),
+    ]);
+    let ssids: Vec<&str> = sorted.iter().map(|n| n.ssid.as_str()).collect();
+    assert_eq!(ssids, ["best", "mid", "weak"]);
+}
+
+#[test]
+fn security_labels_are_lowercase() {
+    assert_eq!(security_label(&WifiSecurity::Open), "open");
+    assert_eq!(security_label(&WifiSecurity::Wpa8021x), "8021x");
+}
