@@ -17,6 +17,10 @@ use tokio::time::timeout;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Print raw daemon payloads as single-line JSON; errors become JSON
+    /// objects on stderr. Default output is human-readable.
+    #[arg(long, global = true)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -164,6 +168,19 @@ enum CliError {
 }
 
 impl CliError {
+    /// The snake_case wire code for this error, used by `--json` output.
+    fn wire_code(&self) -> &'static str {
+        match self {
+            CliError::DaemonUnreachable => "daemon_unreachable",
+            CliError::VersionMismatch => "version_mismatch",
+            CliError::MethodNotFound => "method_not_found",
+            CliError::InvalidParams => "invalid_params",
+            CliError::CredentialRequired => "credential_required",
+            CliError::UnsupportedSecurity => "unsupported_security",
+            _ => "internal_error",
+        }
+    }
+
     fn from_daemon_error(err: &ErrorResponse) -> Self {
         match &err.code {
             ErrorCode::DaemonUnreachable => CliError::DaemonUnreachable,
@@ -177,9 +194,7 @@ impl CliError {
     }
 }
 
-async fn send_request(request: Request) -> Result<Response, CliError> {
-    send_request_with_timeout(request, Duration::from_secs(5)).await
-}
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn send_request_with_timeout(
     request: Request,
@@ -241,223 +256,168 @@ where
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.json;
 
     let result = match cli.command {
         Commands::Daemon { action } => match action {
             DaemonAction::Status => {
-                let request = Request::new("daemon.status", serde_json::Value::Null);
-                match send_request(request).await {
-                    Ok(response) => {
-                        if let Some(result) = response.result {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                            0
-                        } else if let Some(error) = response.error {
-                            eprintln!("Error: {} - {}", error.code, error.message);
-                            1
-                        } else {
-                            eprintln!("Unknown response");
-                            1
-                        }
-                    }
-                    Err(CliError::DaemonUnreachable) => {
-                        eprintln!("Error: Daemon unreachable");
-                        2
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        1
-                    }
-                }
+                request_fmt(
+                    Request::new("daemon.status", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_daemon_status,
+                )
+                .await
             }
         },
         Commands::State => {
-            let request = Request::new("state.get", serde_json::Value::Null);
-            match send_request(request).await {
-                Ok(response) => {
-                    if let Some(result) = response.result {
-                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                        0
-                    } else if let Some(error) = response.error {
-                        eprintln!("Error: {} - {}", error.code, error.message);
-                        1
-                    } else {
-                        eprintln!("Unknown response");
-                        1
-                    }
-                }
-                Err(CliError::DaemonUnreachable) => {
-                    eprintln!("Error: Daemon unreachable");
-                    2
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    1
-                }
-            }
+            request_fmt(
+                Request::new("state.get", serde_json::Value::Null),
+                DEFAULT_TIMEOUT,
+                json,
+                render_state,
+            )
+            .await
         }
         Commands::Airplane { action } => match action {
             AirplaneAction::On => {
-                let request = Request::new("airplane.on", serde_json::Value::Null);
-                match send_request(request).await {
-                    Ok(response) => {
-                        if let Some(result) = response.result {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                            0
-                        } else if let Some(error) = response.error {
-                            eprintln!("Error: {} - {}", error.code, error.message);
-                            1
-                        } else {
-                            eprintln!("Unknown response");
-                            1
-                        }
-                    }
-                    Err(CliError::DaemonUnreachable) => {
-                        eprintln!("Error: Daemon unreachable");
-                        2
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        1
-                    }
-                }
+                request_fmt(
+                    Request::new("airplane.on", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    |_| "Airplane mode on".to_string(),
+                )
+                .await
             }
             AirplaneAction::Off => {
-                let request = Request::new("airplane.off", serde_json::Value::Null);
-                match send_request(request).await {
-                    Ok(response) => {
-                        if let Some(result) = response.result {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                            0
-                        } else if let Some(error) = response.error {
-                            eprintln!("Error: {} - {}", error.code, error.message);
-                            1
-                        } else {
-                            eprintln!("Unkown response");
-                            1
-                        }
-                    }
-                    Err(CliError::DaemonUnreachable) => {
-                        eprintln!("Error: Daemon unreachable");
-                        2
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        1
-                    }
-                }
+                request_fmt(
+                    Request::new("airplane.off", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    |_| "Airplane mode off".to_string(),
+                )
+                .await
             }
             AirplaneAction::Toggle => {
-                let request = Request::new("airplane.toggle", serde_json::Value::Null);
-                match send_request(request).await {
-                    Ok(response) => {
-                        if let Some(result) = response.result {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                            0
-                        } else if let Some(error) = response.error {
-                            eprintln!("Error: {} - {}", error.code, error.message);
-                            1
-                        } else {
-                            eprintln!("Unkown response");
-                            1
-                        }
-                    }
-                    Err(CliError::DaemonUnreachable) => {
-                        eprintln!("Error: Daemon unreachable");
-                        2
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        1
-                    }
-                }
+                request_fmt(
+                    Request::new("airplane.toggle", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    |_| "Airplane mode toggled".to_string(),
+                )
+                .await
             }
             AirplaneAction::Status => {
-                let request = Request::new("airplane.status", serde_json::Value::Null);
-                match send_request(request).await {
-                    Ok(response) => {
-                        if let Some(result) = response.result {
-                            println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                            0
-                        } else if let Some(error) = response.error {
-                            eprintln!("Error: {} - {}", error.code, error.message);
-                            1
-                        } else {
-                            eprintln!("Unknown response");
-                            1
-                        }
-                    }
-                    Err(CliError::DaemonUnreachable) => {
-                        eprintln!("Error: Daemon unreachable");
-                        2
-                    }
-                    Err(e) => {
-                        eprintln!("Error: {}", e);
-                        1
-                    }
-                }
+                request_fmt(
+                    Request::new("airplane.status", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_airplane,
+                )
+                .await
             }
         },
         Commands::Wired { action } => match action {
             WiredAction::Status => {
-                request_exit_code(Request::new("wired.status", serde_json::Value::Null)).await
+                request_fmt(
+                    Request::new("wired.status", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_wired_state,
+                )
+                .await
             }
             WiredAction::Up { interface } => {
-                request_exit_code(Request::new(
-                    "wired.toggle",
-                    serde_json::json!({"interface": interface, "enabled": true}),
-                ))
+                request_fmt(
+                    Request::new(
+                        "wired.toggle",
+                        serde_json::json!({"interface": interface, "enabled": true}),
+                    ),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    move |_| format!("Wired {interface} up"),
+                )
                 .await
             }
             WiredAction::Down { interface } => {
-                request_exit_code(Request::new(
-                    "wired.toggle",
-                    serde_json::json!({"interface": interface, "enabled": false}),
-                ))
+                request_fmt(
+                    Request::new(
+                        "wired.toggle",
+                        serde_json::json!({"interface": interface, "enabled": false}),
+                    ),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    move |_| format!("Wired {interface} down"),
+                )
                 .await
             }
         },
         Commands::Wifi { action } => match action {
             WifiAction::Scan => {
-                request_exit_code_with_timeout(
+                request_fmt(
                     Request::new("wifi.scan", serde_json::Value::Null),
                     Duration::from_secs(30),
+                    json,
+                    render_wifi_scan,
                 )
                 .await
             }
             WifiAction::Disconnect => {
-                request_exit_code(Request::new("wifi.disconnect", serde_json::Value::Null)).await
+                request_fmt(
+                    Request::new("wifi.disconnect", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_wifi_status,
+                )
+                .await
             }
             WifiAction::Autoconnect => {
-                request_exit_code_with_timeout(
+                request_fmt(
                     Request::new("wifi.autoconnect", serde_json::Value::Null),
                     Duration::from_secs(120),
+                    json,
+                    render_wifi_status,
                 )
                 .await
             }
             WifiAction::Power { state } => {
-                let enabled = matches!(state, PowerState::On);
-                request_exit_code(Request::new(
-                    "wifi.power",
-                    serde_json::json!({ "enabled": enabled }),
-                ))
+                let label = match state {
+                    PowerState::On => "on",
+                    PowerState::Off => "off",
+                };
+                request_fmt(
+                    Request::new(
+                        "wifi.power",
+                        serde_json::json!({ "enabled": matches!(state, PowerState::On) }),
+                    ),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    move |_| format!("Wi-Fi radio {label}"),
+                )
                 .await
             }
             WifiAction::Connect {
                 ssid,
                 passphrase_stdin,
                 wait,
-            } => connect_wifi(ssid, passphrase_stdin, wait).await,
+            } => connect_wifi(ssid, passphrase_stdin, wait, json).await,
         },
         Commands::Vpn { action } => match action {
             VpnAction::Status => {
-                request_exit_code(Request::new("vpn.status", serde_json::Value::Null)).await
+                request_fmt(
+                    Request::new("vpn.status", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_vpns,
+                )
+                .await
             }
             VpnAction::Up {
                 profile,
                 auth_stdin,
             } => vpn_up(&profile, auth_stdin, json).await,
             VpnAction::Down { profile } => {
-                request_exit_code_with_timeout(
+                request_fmt(
                     Request::new("vpn.down", serde_json::json!({ "profile": profile })),
                     Duration::from_secs(30),
                     json,
@@ -539,56 +499,60 @@ fn read_vpn_credentials() -> Result<(String, String), std::io::Error> {
     Ok((username, password))
 }
 
-async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64) -> u8 {
-    let request = Request::new("wifi.connect", serde_json::json!({ "ssid": ssid }));
-    match send_request_with_timeout(request, Duration::from_secs(wait)).await {
-        Ok(response) => print_response(response),
-        Err(CliError::CredentialRequired) => {
-            let passphrase = match read_passphrase(&ssid, passphrase_stdin) {
-                Ok(passphrase) => passphrase,
-                Err(error) => {
-                    eprintln!("Error: {}", error);
-                    return 1;
-                }
-            };
+/// Prints one response and returns the process exit code.
+fn finish(response: Response, json: bool, render: impl FnOnce(&serde_json::Value) -> String) -> u8 {
+    let Some(result) = response.result else {
+        return print_cli_error(
+            json,
+            &CliError::InternalError(
+                response
+                    .error
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| "empty response".to_string()),
+            ),
+        );
+    };
 
-            let request = Request::new(
-                "wifi.connect",
-                serde_json::json!({ "ssid": ssid, "passphrase": passphrase }),
-            );
-            match send_request_with_timeout(request, Duration::from_secs(wait)).await {
-                Ok(response) => print_response(response),
-                Err(CliError::DaemonUnreachable) => {
-                    eprintln!("Error: Daemon unreachable");
-                    2
-                }
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    1
-                }
-            }
-        }
-        Err(CliError::DaemonUnreachable) => {
-            eprintln!("Error: Daemon unreachable");
-            2
-        }
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            1
-        }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&result).expect("serializable result")
+        );
+    } else {
+        println!("{}", render(&result));
+    }
+    0
+}
+
+/// Prints one transport/daemon error and returns the process exit code.
+fn print_cli_error(json: bool, error: &CliError) -> u8 {
+    if json {
+        eprintln!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "error": { "code": error.wire_code(), "message": error.to_string() }
+            }))
+            .expect("serializable error")
+        );
+    } else {
+        eprintln!("Error: {error}");
+    }
+    match error {
+        CliError::DaemonUnreachable => 2,
+        _ => 1,
     }
 }
 
-fn print_response(response: Response) -> u8 {
-    if let Some(result) = response.result {
-        println!("{}", serde_json::to_string_pretty(&result).unwrap());
-        0
-    } else if let Some(error) = response.error {
-        eprintln!("Error: {} - {}", error.code, error.message);
-        1
-    } else {
-        eprintln!("Unknown response");
-        1
+/// Sends one request, prints the outcome (human or JSON), returns the code.
+async fn request_fmt(
+    request: Request,
+    response_timeout: Duration,
+    json: bool,
+    render: impl FnOnce(&serde_json::Value) -> String + Send,
+) -> u8 {
+    match send_request_with_timeout(request, response_timeout).await {
+        Ok(response) => finish(response, json, render),
+        Err(error) => print_cli_error(json, &error),
     }
 }
 
@@ -617,38 +581,381 @@ fn read_passphrase(ssid: &str, from_stdin: bool) -> Result<String, std::io::Erro
     Ok(passphrase)
 }
 
-async fn request_exit_code(request: Request) -> u8 {
-    request_exit_code_with_timeout(request, Duration::from_secs(5)).await
-}
+async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64, json: bool) -> u8 {
+    let request = Request::new("wifi.connect", serde_json::json!({ "ssid": ssid }));
+    match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+        Ok(response) => finish(response, json, render_wifi_status),
+        Err(CliError::CredentialRequired) => {
+            let passphrase = match read_passphrase(&ssid, passphrase_stdin) {
+                Ok(passphrase) => passphrase,
+                Err(error) => {
+                    eprintln!("Error: {}", error);
+                    return 1;
+                }
+            };
 
-async fn request_exit_code_with_timeout(request: Request, response_timeout: Duration) -> u8 {
-    match send_request_with_timeout(request, response_timeout).await {
-        Ok(response) => {
-            if let Some(result) = response.result {
-                println!("{}", serde_json::to_string_pretty(&result).unwrap());
-                0
-            } else if let Some(error) = response.error {
-                eprintln!("Error: {} - {}", error.code, error.message);
-                1
-            } else {
-                eprintln!("Unknown response");
-                1
+            let request = Request::new(
+                "wifi.connect",
+                serde_json::json!({ "ssid": ssid, "passphrase": passphrase }),
+            );
+            match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+                Ok(response) => finish(response, json, render_wifi_status),
+                Err(error) => print_cli_error(json, &error),
             }
         }
-        Err(CliError::DaemonUnreachable) => {
-            eprintln!("Error: Daemon unreachable");
-            2
-        }
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            1
+        Err(error) => print_cli_error(json, &error),
+    }
+}
+
+// ------------------------------------------------------------------ human renderers
+
+fn render_daemon_status(result: &serde_json::Value) -> String {
+    let status = result
+        .get("status")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let version = result
+        .get("version")
+        .and_then(|value| value.as_str())
+        .unwrap_or("?");
+    format!("nettray-daemon {version} ({status})")
+}
+
+fn render_state(result: &serde_json::Value) -> String {
+    let Ok(state) = serde_json::from_value::<nettray_core::types::NettrayState>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+
+    let mut lines = vec![nettray_core::view::wifi_status_label(
+        &state.wifi,
+        state.wifi_powered,
+    )];
+
+    if state.wired.interfaces.is_empty() {
+        lines.push("Wired: no tracked interfaces".to_string());
+    } else {
+        for interface in &state.wired.interfaces {
+            lines.push(format!(
+                "Wired {}: {} ({})",
+                interface.name,
+                if interface.online {
+                    "online"
+                } else {
+                    "offline"
+                },
+                interface.operational_state
+            ));
         }
     }
+
+    if state.vpns.is_empty() {
+        lines.push("VPN: no profiles".to_string());
+    } else {
+        for vpn in &state.vpns {
+            let (profile, up) = match vpn {
+                nettray_core::types::VpnState::Up { profile, .. } => (profile, true),
+                nettray_core::types::VpnState::Down { profile } => (profile, false),
+            };
+            lines.push(format!("VPN {profile}: {}", if up { "up" } else { "down" }));
+        }
+    }
+
+    let airplane = matches!(
+        state.airplane,
+        nettray_core::types::AirplaneModeState::On { .. }
+    );
+    lines.push(format!(
+        "Airplane mode: {}",
+        if airplane { "on" } else { "off" }
+    ));
+    lines.join("\n")
+}
+
+fn render_wifi_status(result: &serde_json::Value) -> String {
+    let Ok(status) = serde_json::from_value::<nettray_core::types::WifiStatus>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+    match &status.state {
+        nettray_core::types::WifiState::Connected { ssid, signal, .. } => {
+            let bars = nettray_core::view::signal_bars(*signal);
+            if bars.is_empty() {
+                format!("Connected to {ssid} ({signal}%)")
+            } else {
+                format!("Connected to {ssid} {bars} ({signal}%)")
+            }
+        }
+        nettray_core::types::WifiState::Scanning => "Scanning…".to_string(),
+        nettray_core::types::WifiState::Connecting => "Connecting…".to_string(),
+        nettray_core::types::WifiState::Disconnected => "Not connected".to_string(),
+    }
+}
+
+fn render_wifi_scan(result: &serde_json::Value) -> String {
+    let Ok(status) = serde_json::from_value::<nettray_core::types::WifiStatus>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+
+    let networks = nettray_core::view::sorted_networks(&status.networks);
+    if networks.is_empty() {
+        return "No networks found".to_string();
+    }
+
+    networks
+        .iter()
+        .map(|network| {
+            let security = nettray_core::view::security_label(&network.security);
+            let known = if network.known { ", known" } else { "" };
+            format!(
+                "{}  ({}{})  {}%",
+                nettray_core::view::network_label(network),
+                security,
+                known,
+                network.signal
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_wired_state(result: &serde_json::Value) -> String {
+    let Ok(wired) = serde_json::from_value::<nettray_core::types::WiredState>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+
+    if wired.interfaces.is_empty() {
+        return "No wired interfaces tracked".to_string();
+    }
+    wired
+        .interfaces
+        .iter()
+        .map(|interface| {
+            format!(
+                "Wired {}: {} ({})",
+                interface.name,
+                if interface.online {
+                    "online"
+                } else {
+                    "offline"
+                },
+                interface.operational_state
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_vpns(result: &serde_json::Value) -> String {
+    let Ok(vpns) = serde_json::from_value::<Vec<nettray_core::types::VpnState>>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+
+    if vpns.is_empty() {
+        return "No VPN profiles".to_string();
+    }
+    vpns.iter()
+        .map(|vpn| match vpn {
+            nettray_core::types::VpnState::Up { profile, .. } => {
+                format!("VPN {profile}: up")
+            }
+            nettray_core::types::VpnState::Down { profile } => {
+                format!("VPN {profile}: down")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_airplane(result: &serde_json::Value) -> String {
+    let Ok(airplane) =
+        serde_json::from_value::<nettray_core::types::AirplaneModeState>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+    format!(
+        "Airplane mode: {}",
+        match airplane {
+            nettray_core::types::AirplaneModeState::On { .. } => "on",
+            nettray_core::types::AirplaneModeState::Off => "off",
+        }
+    )
+}
+
+/// Renderers are total: if a payload does not match the expected shape, the
+/// raw JSON is shown instead of failing the command.
+fn fallback_json(result: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nettray_core::view;
+
+    #[test]
+    fn daemon_status_renders_a_human_line() {
+        let result = serde_json::json!({ "status": "running", "version": "0.1.0" });
+        assert_eq!(
+            render_daemon_status(&result),
+            "nettray-daemon 0.1.0 (running)"
+        );
+    }
+
+    #[test]
+    fn state_renders_a_multi_line_summary() {
+        let state = nettray_core::types::NettrayState {
+            wifi: nettray_core::types::WifiState::Connected {
+                ssid: "home".to_string(),
+                portal: nettray_core::types::PortalState::None,
+                signal: 90,
+            },
+            wired: nettray_core::types::WiredState {
+                interfaces: vec![nettray_core::types::WiredInterface {
+                    index: 2,
+                    name: "eth0".to_string(),
+                    operational_state: "routable".to_string(),
+                    carrier_state: "carrier".to_string(),
+                    online_state: "online".to_string(),
+                    administrative_state: "configured".to_string(),
+                    online: true,
+                }],
+            },
+            vpns: vec![nettray_core::types::VpnState::Up {
+                profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            }],
+            ..Default::default()
+        };
+        let result = serde_json::to_value(&state).expect("serialize state");
+
+        assert_eq!(
+            render_state(&result),
+            "Wi-Fi: connected to home ▂▄▆█ (90%)\nWired eth0: online (routable)\nVPN office: up\nAirplane mode: off"
+        );
+    }
+
+    #[test]
+    fn empty_state_sections_have_explicit_lines() {
+        let result = serde_json::to_value(nettray_core::types::NettrayState::default())
+            .expect("serialize state");
+        assert_eq!(
+            render_state(&result),
+            "Wi-Fi: disconnected\nWired: no tracked interfaces\nVPN: no profiles\nAirplane mode: off"
+        );
+    }
+
+    #[test]
+    fn wifi_scan_renders_sorted_human_lines() {
+        let status = nettray_core::types::WifiStatus {
+            state: nettray_core::types::WifiState::Disconnected,
+            networks: vec![home_network_json("weak", 20), home_network_json("best", 90)],
+            powered: true,
+        };
+        let result = serde_json::to_value(&status).expect("serialize status");
+
+        assert_eq!(
+            render_wifi_scan(&result),
+            "▂▄▆█ best  (psk)  90%\n▂ weak  (psk)  20%"
+        );
+    }
+
+    #[test]
+    fn empty_scan_says_so() {
+        let status = nettray_core::types::WifiStatus {
+            state: nettray_core::types::WifiState::Disconnected,
+            networks: Vec::new(),
+            powered: true,
+        };
+        let result = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(render_wifi_scan(&result), "No networks found");
+    }
+
+    fn home_network_json(ssid: &str, signal: u8) -> nettray_core::types::WifiNetwork {
+        nettray_core::types::WifiNetwork {
+            path: format!("/net/connman/iwd/0/3/{ssid}"),
+            ssid: ssid.to_string(),
+            security: nettray_core::types::WifiSecurity::Psk,
+            signal,
+            known: false,
+            connected: false,
+        }
+    }
+
+    #[test]
+    fn wifi_status_renders_the_connection_line() {
+        let status = nettray_core::types::WifiStatus {
+            state: nettray_core::types::WifiState::Connected {
+                ssid: "home".to_string(),
+                portal: nettray_core::types::PortalState::None,
+                signal: 90,
+            },
+            networks: Vec::new(),
+            powered: true,
+        };
+        let result = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(render_wifi_status(&result), "Connected to home ▂▄▆█ (90%)");
+
+        let disconnected = nettray_core::types::WifiStatus {
+            state: nettray_core::types::WifiState::Disconnected,
+            networks: Vec::new(),
+            powered: true,
+        };
+        let result = serde_json::to_value(&disconnected).expect("serialize status");
+        assert_eq!(render_wifi_status(&result), "Not connected");
+    }
+
+    #[test]
+    fn vpns_render_one_line_per_profile() {
+        let vpns = vec![
+            nettray_core::types::VpnState::Down {
+                profile: "corp".to_string(),
+            },
+            nettray_core::types::VpnState::Up {
+                profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            },
+        ];
+        let result = serde_json::to_value(&vpns).expect("serialize vpns");
+        assert_eq!(render_vpns(&result), "VPN corp: down\nVPN office: up");
+    }
+
+    #[test]
+    fn airplane_renders_the_state() {
+        let result = serde_json::to_value(nettray_core::types::AirplaneModeState::Off)
+            .expect("serialize airplane");
+        assert_eq!(render_airplane(&result), "Airplane mode: off");
+    }
+
+    #[test]
+    fn unexpected_payloads_fall_back_to_raw_json() {
+        let result = serde_json::json!({ "unexpected": true });
+        assert!(render_state(&result).contains("\"unexpected\""));
+    }
+
+    #[test]
+    fn error_wire_codes_cover_the_kinds() {
+        assert_eq!(
+            CliError::DaemonUnreachable.wire_code(),
+            "daemon_unreachable"
+        );
+        assert_eq!(
+            CliError::CredentialRequired.wire_code(),
+            "credential_required"
+        );
+        assert_eq!(
+            CliError::InternalError("boom".to_string()).wire_code(),
+            "internal_error"
+        );
+    }
+
+    #[test]
+    fn levers_use_the_shared_helpers() {
+        assert_eq!(view::lever_label("VPN office", true), "VPN office: On  ──●");
+    }
 
     #[tokio::test]
     async fn rejects_a_response_with_a_mismatched_id() {
