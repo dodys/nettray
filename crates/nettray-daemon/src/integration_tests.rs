@@ -544,9 +544,9 @@ async fn wifi_state_sequence_through_fake_iwd() {
     .await;
 }
 
-/// Wired routable while wifi connected → wifi
-/// disconnects after the debounce, and the policy does not fight a manual
-/// reconnect.
+/// Wired routable while wifi connected → wifi disconnects once the debounce
+/// runs out, without any further backend event, and the policy does not
+/// fight a manual reconnect.
 #[tokio::test]
 async fn prefer_wired_disconnects_after_the_debounce() {
     let harness = harness(vec![home_network(true, false)], true).await;
@@ -563,7 +563,7 @@ async fn prefer_wired_disconnects_after_the_debounce() {
     })
     .await;
 
-    // The wired link becomes routable: the first event only arms the debounce.
+    // The wired link becomes routable: one event arms the debounce.
     {
         let mut inner = harness.wired_inner.lock().await;
         *inner = routable_eth0();
@@ -578,9 +578,7 @@ async fn prefer_wired_disconnects_after_the_debounce() {
         "debounce must not have elapsed yet"
     );
 
-    // Second event after the 20ms window: Wi-Fi is disconnected.
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    harness.wired.notify_daemon();
+    // No further event: the debounce timer disconnects Wi-Fi on its own.
     wait_for(
         &mut receiver,
         "wifi disconnected by prefer_wired",
@@ -633,8 +631,6 @@ async fn prefer_wired_wireless_fallback() {
         let mut inner = harness.wired_inner.lock().await;
         *inner = routable_eth0();
     }
-    harness.wired.notify_daemon();
-    tokio::time::sleep(Duration::from_millis(30)).await;
     harness.wired.notify_daemon();
     wait_for(
         &mut receiver,

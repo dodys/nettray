@@ -104,6 +104,12 @@ impl PreferWired {
         Action::None
     }
 
+    /// When the pending disconnect candidate's debounce runs out, if a
+    /// candidate is pending. The daemon re-evaluates at that moment.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.candidate_since.map(|since| since + self.debounce)
+    }
+
     fn reset(&mut self) {
         self.session_active = false;
         self.candidate_since = None;
@@ -156,6 +162,20 @@ mod tests {
             );
         }
         assert!(wired_routable(&wired(true)));
+    }
+
+    #[test]
+    fn a_pending_candidate_has_a_deadline_one_debounce_later() {
+        let mut policy = PreferWired::new(true);
+        assert_eq!(policy.deadline(), None);
+
+        let start = Instant::now();
+        policy.evaluate(true, true, start);
+        assert_eq!(policy.deadline(), Some(start + DEBOUNCE));
+
+        // Wi-Fi went away on its own: nothing left to wait for.
+        policy.evaluate(true, false, start + Duration::from_secs(1));
+        assert_eq!(policy.deadline(), None);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Instant;
 
@@ -44,7 +46,13 @@ pub(crate) struct DaemonState {
     wifi_ops: Mutex<()>,
     wired_ops: Mutex<()>,
     vpn_ops: Mutex<()>,
-    prefer_wired: Mutex<PreferWired>,
+    prefer_wired: Mutex<PreferWiredSlot>,
+}
+
+/// The prefer-wired policy plus the debounce deadline a timer is armed for.
+struct PreferWiredSlot {
+    policy: PreferWired,
+    armed: Option<Instant>,
 }
 
 impl DaemonState {
@@ -107,7 +115,10 @@ impl DaemonState {
             wifi_ops: Mutex::new(()),
             wired_ops: Mutex::new(()),
             vpn_ops: Mutex::new(()),
-            prefer_wired: Mutex::new(prefer_wired),
+            prefer_wired: Mutex::new(PreferWiredSlot {
+                policy: prefer_wired,
+                armed: None,
+            }),
         }
     }
 
@@ -155,9 +166,12 @@ impl DaemonState {
     /// Runs the prefer-wired policy and carries out the resulting action.
     ///
     /// Wired and Wi-Fi monitors both call this after their refreshes; the
-    /// policy itself is a pure state machine (see `prefer_wired`).
+    /// policy itself is a pure state machine (see `prefer_wired`). While a
+    /// disconnect candidate is pending, a timer re-evaluates the policy when
+    /// its debounce runs out, so the disconnect does not wait for another
+    /// backend event.
     async fn evaluate_prefer_wired(self: &Arc<Self>) {
-        let mut policy = self.prefer_wired.lock().await;
+        let mut slot = self.prefer_wired.lock().await;
         let (routable, wifi_connected) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             (
@@ -165,7 +179,17 @@ impl DaemonState {
                 matches!(state.wifi, WifiState::Connected { .. }),
             )
         };
-        let action = policy.evaluate(routable, wifi_connected, Instant::now());
+        let action = slot
+            .policy
+            .evaluate(routable, wifi_connected, Instant::now());
+
+        let deadline = slot.policy.deadline();
+        if deadline != slot.armed {
+            slot.armed = deadline;
+            if let Some(deadline) = deadline {
+                tokio::spawn(prefer_wired_timer(Arc::clone(self), deadline));
+            }
+        }
 
         match action {
             PreferWiredAction::None => {}
@@ -464,6 +488,18 @@ impl DaemonState {
             ),
         }
     }
+}
+
+/// Re-evaluates the prefer-wired policy once `deadline` has passed. Boxed
+/// because it calls back into `evaluate_prefer_wired`, which spawns it.
+fn prefer_wired_timer(
+    state: SharedDaemonState,
+    deadline: Instant,
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+        state.evaluate_prefer_wired().await;
+    })
 }
 
 fn apply_wifi_status(state: &mut NettrayState, status: &WifiStatus) {
