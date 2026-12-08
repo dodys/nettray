@@ -33,7 +33,7 @@ async fn main() -> Result<(), DaemonError> {
 
     let listener = socket::get_listener()?;
     let daemon_state = Arc::new(DaemonState::new(&config).await?);
-    daemon_state.refresh_state().await?;
+    daemon_state.refresh_state().await;
 
     if let Err(error) = DaemonState::spawn_wired_monitor(&daemon_state).await {
         log::warn!("wired event monitoring unavailable: {error}");

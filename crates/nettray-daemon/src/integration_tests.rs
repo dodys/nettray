@@ -164,6 +164,8 @@ impl WifiBackend for FakeWifi {
 struct FakeWired {
     inner: Arc<tokio::sync::Mutex<WiredState>>,
     daemon_events: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// Makes every state read fail, like an unreachable networkd.
+    failing: Arc<AtomicBool>,
 }
 
 impl FakeWired {
@@ -173,6 +175,7 @@ impl FakeWired {
             Self {
                 inner: Arc::clone(&inner),
                 daemon_events: Arc::new(tokio::sync::Mutex::new(None)),
+                failing: Arc::new(AtomicBool::new(false)),
             },
             inner,
         )
@@ -191,6 +194,9 @@ impl FakeWired {
 #[async_trait]
 impl WiredControl for FakeWired {
     async fn get_state(&self) -> io::Result<WiredState> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(io::Error::other("networkd is not running"));
+        }
         Ok(self.inner.lock().await.clone())
     }
 
@@ -804,4 +810,22 @@ async fn a_slow_vpn_handshake_does_not_block_other_requests() {
         response.error.is_none(),
         "vpn.up completes after the handshake"
     );
+}
+
+/// One unreachable backend does not fail `state.get`: its section keeps
+/// the last known value and the others are still refreshed.
+#[tokio::test]
+async fn state_get_survives_an_unavailable_backend() {
+    let harness = harness(vec![home_network(true, false)], false).await;
+    harness.wired.failing.store(true, Ordering::SeqCst);
+
+    let response = request(&harness, "state.get", serde_json::Value::Null).await;
+    assert!(response.error.is_none(), "state.get must still answer");
+    let snapshot: StateSnapshot =
+        serde_json::from_value(response.result.expect("snapshot")).expect("snapshot shape");
+    assert!(
+        !snapshot.state.wifi_networks.is_empty(),
+        "the healthy wifi backend is refreshed"
+    );
+    assert_eq!(snapshot.state.wired, WiredState::default());
 }

@@ -332,7 +332,31 @@ impl IwdWifiBackend {
         })
     }
 
+    /// Wi-Fi status. While iwd is not on the bus there is no radio to
+    /// report: that is the powered-off status, not an error.
     async fn status(&self) -> io::Result<WifiStatus> {
+        match self.read_status().await {
+            Err(error) if !self.iwd_running().await => {
+                log::debug!("iwd is not running: {error}");
+                Ok(unpowered_status())
+            }
+            result => result,
+        }
+    }
+
+    /// Whether iwd owns its bus name. Unknown counts as running, so a real
+    /// iwd error is not hidden behind the powered-off status.
+    async fn iwd_running(&self) -> bool {
+        let Ok(dbus) = zbus::fdo::DBusProxy::new(&self.connection).await else {
+            return true;
+        };
+        let Ok(name) = zbus::names::BusName::try_from(IWD_SERVICE) else {
+            return true;
+        };
+        dbus.name_has_owner(name).await.unwrap_or(true)
+    }
+
+    async fn read_status(&self) -> io::Result<WifiStatus> {
         let device_path = self.primary_device_path().await?;
         if !self.device_powered(device_path.as_str()).await {
             // A powered-off radio has no station state or scan results, and
@@ -409,7 +433,7 @@ impl IwdWifiBackend {
 
     /// Errors for operations that need a powered-on radio.
     async fn ensure_powered(&self) -> io::Result<()> {
-        if self.status().await?.powered {
+        if self.read_status().await?.powered {
             Ok(())
         } else {
             Err(io::Error::other("wifi radio is powered off"))

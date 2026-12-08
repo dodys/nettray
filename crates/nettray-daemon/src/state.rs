@@ -120,13 +120,36 @@ impl DaemonState {
     }
 
     /// Refreshes every backend and publishes the result.
-    pub(crate) async fn refresh_state(self: &Arc<Self>) -> Result<(), io::Error> {
-        self.refresh_wifi().await?;
-        self.refresh_airplane().await?;
-        self.refresh_wired().await?;
-        self.refresh_vpns().await?;
+    ///
+    /// A backend that fails to answer keeps its last known section and the
+    /// failure is logged: one unavailable service must not hide the others.
+    pub(crate) async fn refresh_state(self: &Arc<Self>) {
+        let (wifi, airplane, wired, vpns) = tokio::join!(
+            self.wifi.status(),
+            async { self.airplane.status() },
+            self.wired.get_state(),
+            self.vpn.status(),
+        );
+
+        self.update(|state| {
+            match wifi {
+                Ok(status) => apply_wifi_status(state, &status),
+                Err(error) => log::warn!("wifi refresh failed: {error}"),
+            }
+            match airplane {
+                Ok(airplane) => state.airplane = airplane,
+                Err(error) => log::warn!("airplane refresh failed: {error}"),
+            }
+            match wired {
+                Ok(wired) => state.wired = wired,
+                Err(error) => log::warn!("wired refresh failed: {error}"),
+            }
+            match vpns {
+                Ok(vpns) => state.vpns = vpns,
+                Err(error) => log::warn!("vpn refresh failed: {error}"),
+            }
+        });
         self.evaluate_prefer_wired().await;
-        Ok(())
     }
 
     /// Runs the prefer-wired policy and carries out the resulting action.
@@ -374,13 +397,10 @@ impl DaemonState {
                     }
                 }
             }
-            "state.get" => match self.refresh_state().await {
-                Ok(()) => json_response(req.id, &self.events.current()),
-                Err(error) => {
-                    log::error!("state.get failed: {}", error);
-                    Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                }
-            },
+            "state.get" => {
+                self.refresh_state().await;
+                json_response(req.id, &self.events.current())
+            }
             "airplane.on" => {
                 self.airplane_action(req.id, "airplane.on", |airplane| airplane.on())
                     .await
