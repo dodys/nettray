@@ -4,7 +4,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -30,6 +30,8 @@ struct FakeWifi {
     inner: Arc<tokio::sync::Mutex<FakeWifiInner>>,
     /// The channel the daemon handed to the backend for refresh events.
     daemon_events: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// How often the daemon read the Wi-Fi status.
+    status_reads: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -50,6 +52,7 @@ impl FakeWifi {
             Self {
                 inner: Arc::clone(&inner),
                 daemon_events: Arc::new(tokio::sync::Mutex::new(None)),
+                status_reads: Arc::new(AtomicUsize::new(0)),
             },
             inner,
         )
@@ -84,6 +87,7 @@ impl FakeWifi {
 #[async_trait]
 impl WifiBackend for FakeWifi {
     async fn status(&self) -> io::Result<WifiStatus> {
+        self.status_reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.render(&*self.inner.lock().await))
     }
 
@@ -599,7 +603,7 @@ async fn prefer_wired_disconnects_after_the_debounce() {
     .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     harness.wired.notify_daemon();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         matches!(
             receiver.borrow_and_update().state.wifi,
@@ -824,4 +828,25 @@ async fn state_get_survives_an_unavailable_backend() {
         "the healthy wifi backend is refreshed"
     );
     assert_eq!(snapshot.state.wired, WiredState::default());
+}
+
+/// A burst of backend signals (one per changed D-Bus property) costs one
+/// refresh, not one per signal.
+#[tokio::test]
+async fn bursts_of_backend_events_are_coalesced() {
+    let harness = harness(vec![home_network(true, false)], false).await;
+    let mut receiver = harness.receiver.clone();
+    let before = harness.wifi.status_reads.load(Ordering::SeqCst);
+
+    for _ in 0..10 {
+        harness.wifi.notify_daemon();
+    }
+    wait_for(&mut receiver, "scan results published", |state| {
+        !state.wifi_networks.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let reads = harness.wifi.status_reads.load(Ordering::SeqCst) - before;
+    assert_eq!(reads, 1, "ten signals in one burst must refresh once");
 }

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
@@ -25,6 +25,11 @@ use crate::backends::wireguard::WireguardBackend;
 use crate::prefer_wired::{Action as PreferWiredAction, PreferWired, wired_routable};
 
 pub(crate) type SharedDaemonState = Arc<DaemonState>;
+
+/// How long a monitor waits after a backend signal before refreshing. iwd
+/// and networkd send one `PropertiesChanged` per changed property, so a
+/// single transition arrives as a burst; the burst costs one refresh.
+const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 
 /// The daemon: backends, the state model and the state hub.
 ///
@@ -237,12 +242,13 @@ impl DaemonState {
     }
 
     pub(crate) async fn spawn_wired_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
-        let (events, mut updates) = mpsc::unbounded_channel();
+        let (events, updates) = mpsc::unbounded_channel();
         state.wired.spawn_property_monitor(events).await?;
 
         let state = Arc::clone(state);
-        tokio::spawn(async move {
-            while updates.recv().await.is_some() {
+        spawn_refresh_loop(updates, move || {
+            let state = Arc::clone(&state);
+            async move {
                 if let Err(error) = state.refresh_wired().await {
                     log::warn!("wired refresh failed: {error}");
                 }
@@ -254,12 +260,13 @@ impl DaemonState {
     }
 
     pub(crate) async fn spawn_wifi_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
-        let (events, mut updates) = mpsc::unbounded_channel();
+        let (events, updates) = mpsc::unbounded_channel();
         state.wifi.spawn_property_monitor(events).await?;
 
         let state = Arc::clone(state);
-        tokio::spawn(async move {
-            while updates.recv().await.is_some() {
+        spawn_refresh_loop(updates, move || {
+            let state = Arc::clone(&state);
+            async move {
                 if let Err(error) = state.refresh_wifi().await {
                     log::warn!("wifi refresh failed: {error}");
                 }
@@ -271,12 +278,13 @@ impl DaemonState {
     }
 
     pub(crate) async fn spawn_vpn_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
-        let (events, mut updates) = mpsc::unbounded_channel();
+        let (events, updates) = mpsc::unbounded_channel();
         state.vpn.spawn_state_monitor(events).await?;
 
         let state = Arc::clone(state);
-        tokio::spawn(async move {
-            while updates.recv().await.is_some() {
+        spawn_refresh_loop(updates, move || {
+            let state = Arc::clone(&state);
+            async move {
                 if let Err(error) = state.refresh_vpns().await {
                     log::warn!("vpn refresh failed: {error}");
                 }
@@ -500,6 +508,23 @@ fn prefer_wired_timer(
         tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
         state.evaluate_prefer_wired().await;
     })
+}
+
+/// Runs `refresh` for every burst of backend events: after the first event
+/// it waits `COALESCE_WINDOW`, drops the events that arrived meanwhile and
+/// refreshes once.
+fn spawn_refresh_loop<F, Fut>(mut updates: mpsc::UnboundedReceiver<()>, refresh: F)
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    tokio::spawn(async move {
+        while updates.recv().await.is_some() {
+            tokio::time::sleep(COALESCE_WINDOW).await;
+            while updates.try_recv().is_ok() {}
+            refresh().await;
+        }
+    });
 }
 
 fn apply_wifi_status(state: &mut NettrayState, status: &WifiStatus) {
