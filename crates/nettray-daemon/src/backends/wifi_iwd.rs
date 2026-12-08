@@ -178,15 +178,12 @@ impl IwdWifiBackend {
             .await
             .map_err(|error| io::Error::other(format!("serve iwd agent: {error}")))?;
 
-        let manager = IwdAgentManagerProxy::new(&connection)
-            .await
-            .map_err(|error| io::Error::other(format!("connect to iwd: {error}")))?;
-        let path = zbus::ObjectPath::try_from(IWD_AGENT_PATH)
-            .map_err(|error| io::Error::other(format!("invalid agent path: {error}")))?;
-        manager
-            .register_agent(&path)
-            .await
-            .map_err(|error| io::Error::other(format!("register iwd agent: {error}")))?;
+        // Watch for iwd before the first registration, so an iwd that
+        // starts in between is not missed.
+        spawn_agent_registration(&connection).await?;
+        if let Err(error) = register_agent(&connection).await {
+            log::warn!("iwd agent not registered (is iwd running?): {error}");
+        }
 
         Ok(Self {
             connection,
@@ -569,10 +566,13 @@ impl WifiBackend for IwdWifiBackend {
             .member("PropertiesChanged")
             .build()
             .map_err(|error| io::Error::other(format!("build iwd match rule: {error}")))?;
-        let mut messages =
+        let properties =
             MessageStream::for_match_rule(rule, &self.connection, NonZeroUsize::new(64))
                 .await
                 .map_err(|error| io::Error::other(format!("watch iwd properties: {error}")))?;
+        // iwd starting or stopping changes the whole Wi-Fi state.
+        let owners = iwd_owner_stream(&self.connection).await?;
+        let mut messages = futures_util::stream::select(properties, owners);
 
         tokio::spawn(async move {
             while let Some(message) = messages.next().await {
@@ -587,6 +587,63 @@ impl WifiBackend for IwdWifiBackend {
 
         Ok(())
     }
+}
+
+/// Registers nettray's passphrase agent with iwd's `AgentManager`.
+async fn register_agent(connection: &Connection) -> io::Result<()> {
+    let manager = IwdAgentManagerProxy::new(connection)
+        .await
+        .map_err(|error| io::Error::other(format!("connect to iwd: {error}")))?;
+    let path = zbus::ObjectPath::try_from(IWD_AGENT_PATH)
+        .map_err(|error| io::Error::other(format!("invalid agent path: {error}")))?;
+    manager
+        .register_agent(&path)
+        .await
+        .map_err(|error| io::Error::other(format!("register iwd agent: {error}")))
+}
+
+/// `NameOwnerChanged` signals for iwd's bus name: iwd starting, stopping
+/// or restarting.
+async fn iwd_owner_stream(connection: &Connection) -> io::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .add_arg(IWD_SERVICE)
+        .build()
+        .map_err(|error| io::Error::other(format!("build iwd owner match rule: {error}")))?;
+    MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(8))
+        .await
+        .map_err(|error| io::Error::other(format!("watch iwd owner: {error}")))
+}
+
+/// Registers the agent again whenever iwd (re)appears on the bus. iwd
+/// forgets its agents when it exits, so without this a restarted iwd would
+/// have nobody to ask for passphrases.
+async fn spawn_agent_registration(connection: &Connection) -> io::Result<()> {
+    let mut owners = iwd_owner_stream(connection).await?;
+    let connection = connection.clone();
+    tokio::spawn(async move {
+        while let Some(message) = owners.next().await {
+            let Ok(message) = message else {
+                continue;
+            };
+            let Ok((_, _, new_owner)) = message.body().deserialize::<(String, String, String)>()
+            else {
+                continue;
+            };
+            if new_owner.is_empty() {
+                log::warn!("iwd left the bus");
+                continue;
+            }
+            match register_agent(&connection).await {
+                Ok(()) => log::info!("iwd appeared on the bus; agent registered"),
+                Err(error) => log::warn!("iwd agent registration failed: {error}"),
+            }
+        }
+    });
+    Ok(())
 }
 
 /// The strongest known-but-not-connected network in the scan results.
