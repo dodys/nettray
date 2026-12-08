@@ -60,6 +60,12 @@ AppIndicator).
    connected one (`✓`) disconnects.
 4. Scanning from the submenu works while disconnected.
 5. `wifi autoconnect` (CLI only) joins the strongest known network in range.
+6. Restart iwd (`sudo systemctl restart iwd`): the daemon logs `iwd appeared
+   on the bus; agent registered`, and connecting to an unknown PSK network
+   still prompts for the passphrase.
+7. Stop iwd, then start the daemon: it starts, and Wi-Fi shows as radio off.
+   Start iwd: the Wi-Fi state and networks appear without restarting the
+   daemon.
 
 ### Radio power
 
@@ -80,6 +86,15 @@ AppIndicator).
    offline, airplane mode and daemon unreachable.
 5. With a wired interface online, the icon stays wired whatever Wi-Fi does
    (power on, scan, connect).
+
+## Daemon responsiveness
+
+1. During a long operation (a `wifi scan`, or `vpn up` on an OpenVPN
+   profile still handshaking), `nettray-cli state` and the tray's other
+   controls keep answering.
+2. Stop networkd (`sudo systemctl stop systemd-networkd`): `nettray-cli
+   state` still answers, with the last known wired state, and the daemon
+   logs `wired refresh failed`.
 
 ## Daemon reconnect
 

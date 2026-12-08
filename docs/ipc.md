@@ -126,7 +126,7 @@ and publish it; the response carries the refreshed status:
 | Method            | Params                                                | Result                  | Notes |
 | ----------------- | ----------------------------------------------------- | ----------------------- | ----- |
 | `daemon.status`   | —                                                     | `{ "status": "running", "version": "…" }` | |
-| `state.get`       | —                                                     | `StateSnapshot`         | Refreshes everything, publishes, returns the complete snapshot |
+| `state.get`       | —                                                     | `StateSnapshot`         | Refreshes everything, publishes, returns the complete snapshot. A backend that cannot be read keeps its last known section; the request still succeeds |
 | `state.subscribe` | —                                                     | `{ "result": "subscribed" }` | Then events; see above |
 | `wifi.scan`       | —                                                     | `WifiStatus`            | Waits until the scan completes; errors while the radio is off |
 | `wifi.connect`    | `{ "ssid": "…" , "passphrase": "…" }` (passphrase optional) | `WifiStatus`      | Scans if the SSID is not cached. Unknown PSK without passphrase → `credential_required`; WEP/802.1X → `unsupported_security`; known PSK/open needs no passphrase |
