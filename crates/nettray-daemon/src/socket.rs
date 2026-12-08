@@ -46,7 +46,7 @@ pub(crate) async fn serve_connection(
     socket: UnixStream,
     state: SharedDaemonState,
 ) -> Result<(), DaemonError> {
-    let subscription = Some(state.lock().await.subscribe());
+    let subscription = Some(state.subscribe());
     handle_connection(
         socket,
         move |request| dispatch(Arc::clone(&state), request),

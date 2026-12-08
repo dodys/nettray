@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use nettray_core::Config;
 use state::DaemonState;
-use tokio::sync::Mutex;
 
 #[derive(thiserror::Error, Debug)]
 enum DaemonError {
@@ -33,9 +32,8 @@ async fn main() -> Result<(), DaemonError> {
     );
 
     let listener = socket::get_listener()?;
-    let mut daemon_state = DaemonState::new(&config).await?;
+    let daemon_state = Arc::new(DaemonState::new(&config).await?);
     daemon_state.refresh_state().await?;
-    let daemon_state = Arc::new(Mutex::new(daemon_state));
 
     if let Err(error) = DaemonState::spawn_wired_monitor(&daemon_state).await {
         log::warn!("wired event monitoring unavailable: {error}");

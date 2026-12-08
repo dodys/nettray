@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Instant;
 
 use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
@@ -7,6 +9,7 @@ use nettray_core::state::StateHub;
 use nettray_core::types::{
     AirplaneModeState, NettrayState, VpnState, WifiState, WifiStatus, WiredState,
 };
+use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use nettray_core::state::StateSnapshot;
@@ -19,16 +22,29 @@ use crate::backends::wired::{WiredBackend, WiredControl};
 use crate::backends::wireguard::WireguardBackend;
 use crate::prefer_wired::{Action as PreferWiredAction, PreferWired, wired_routable};
 
-pub(crate) type SharedDaemonState = Arc<Mutex<DaemonState>>;
+pub(crate) type SharedDaemonState = Arc<DaemonState>;
 
+/// The daemon: backends, the state model and the state hub.
+///
+/// There is no lock around the whole daemon. Backend calls run without
+/// holding the state model, so a slow operation (a Wi-Fi scan, an OpenVPN
+/// handshake) does not block `state.get`, status requests, the monitors or
+/// the other backends. Operations that change one backend are serialised by
+/// that backend's `*_ops` lock, so two clients cannot interleave them.
 pub(crate) struct DaemonState {
-    state: NettrayState,
+    /// The state model. Locked only to apply a backend result and publish
+    /// it, never across a backend call.
+    state: StdMutex<NettrayState>,
     events: StateHub,
     airplane: Box<dyn AirplaneControl>,
     wifi: Box<dyn WifiBackend>,
     wired: Box<dyn WiredControl>,
     vpn: Box<dyn VpnBackend>,
-    prefer_wired: PreferWired,
+    airplane_ops: Mutex<()>,
+    wifi_ops: Mutex<()>,
+    wired_ops: Mutex<()>,
+    vpn_ops: Mutex<()>,
+    prefer_wired: Mutex<PreferWired>,
 }
 
 impl DaemonState {
@@ -36,7 +52,7 @@ impl DaemonState {
         self.events.subscribe()
     }
 
-    pub(crate) async fn new(config: &Config) -> Result<Self, std::io::Error> {
+    pub(crate) async fn new(config: &Config) -> Result<Self, io::Error> {
         let airplane = AirplaneMode::new()?;
         airplane.restore()?;
         let wifi = IwdWifiBackend::new().await?;
@@ -50,17 +66,14 @@ impl DaemonState {
         if let Err(error) = vpn.adopt_orphans().await {
             log::warn!("vpn adoption failed: {error}");
         }
-        let state = NettrayState::default();
 
-        Ok(Self {
-            events: StateHub::new(state.clone()),
-            state,
-            airplane: Box::new(airplane),
-            wifi: Box::new(wifi),
-            wired: Box::new(wired),
-            vpn: Box::new(vpn),
-            prefer_wired: PreferWired::new(config.prefer_wired.enabled),
-        })
+        Ok(Self::from_parts(
+            Box::new(wifi),
+            Box::new(wired),
+            Box::new(vpn),
+            Box::new(airplane),
+            PreferWired::new(config.prefer_wired.enabled),
+        ))
     }
 
     /// Builds a daemon around injected backends — the fake-backend
@@ -73,23 +86,45 @@ impl DaemonState {
         airplane: Box<dyn AirplaneControl>,
         prefer_wired: PreferWired,
     ) -> Self {
+        Self::from_parts(wifi, wired, vpn, airplane, prefer_wired)
+    }
+
+    fn from_parts(
+        wifi: Box<dyn WifiBackend>,
+        wired: Box<dyn WiredControl>,
+        vpn: Box<dyn VpnBackend>,
+        airplane: Box<dyn AirplaneControl>,
+        prefer_wired: PreferWired,
+    ) -> Self {
         Self {
-            state: NettrayState::default(),
+            state: StdMutex::new(NettrayState::default()),
             events: StateHub::new(NettrayState::default()),
+            airplane,
             wifi,
             wired,
             vpn,
-            airplane,
-            prefer_wired,
+            airplane_ops: Mutex::new(()),
+            wifi_ops: Mutex::new(()),
+            wired_ops: Mutex::new(()),
+            vpn_ops: Mutex::new(()),
+            prefer_wired: Mutex::new(prefer_wired),
         }
     }
 
-    pub(crate) async fn refresh_state(&mut self) -> Result<(), std::io::Error> {
+    /// Applies a change to the state model and publishes the result. An
+    /// unchanged state keeps its revision and wakes nobody.
+    fn update(&self, apply: impl FnOnce(&mut NettrayState)) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        apply(&mut state);
+        self.events.publish(state.clone());
+    }
+
+    /// Refreshes every backend and publishes the result.
+    pub(crate) async fn refresh_state(self: &Arc<Self>) -> Result<(), io::Error> {
         self.refresh_wifi().await?;
         self.refresh_airplane().await?;
         self.refresh_wired().await?;
         self.refresh_vpns().await?;
-        self.publish_state();
         self.evaluate_prefer_wired().await;
         Ok(())
     }
@@ -98,135 +133,105 @@ impl DaemonState {
     ///
     /// Wired and Wi-Fi monitors both call this after their refreshes; the
     /// policy itself is a pure state machine (see `prefer_wired`).
-    async fn evaluate_prefer_wired(&mut self) {
-        let action = self.prefer_wired.evaluate(
-            wired_routable(&self.state.wired),
-            matches!(self.state.wifi, WifiState::Connected { .. }),
-            std::time::Instant::now(),
-        );
+    async fn evaluate_prefer_wired(self: &Arc<Self>) {
+        let mut policy = self.prefer_wired.lock().await;
+        let (routable, wifi_connected) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                wired_routable(&state.wired),
+                matches!(state.wifi, WifiState::Connected { .. }),
+            )
+        };
+        let action = policy.evaluate(routable, wifi_connected, Instant::now());
 
         match action {
             PreferWiredAction::None => {}
             PreferWiredAction::DisconnectWifi => {
                 log::info!("prefer_wired: wired link is routable; disconnecting wifi");
+                let _ops = self.wifi_ops.lock().await;
                 match self.wifi.disconnect().await {
-                    Ok(status) => {
-                        self.apply_wifi_status(&status);
-                        self.publish_state();
-                    }
+                    Ok(status) => self.update(|state| apply_wifi_status(state, &status)),
                     Err(error) => log::warn!("prefer_wired wifi disconnect failed: {error}"),
                 }
             }
             PreferWiredAction::ReconnectWifi => {
                 log::info!("prefer_wired: wired link went away; reconnecting wifi");
+                let _ops = self.wifi_ops.lock().await;
                 match self.wifi.autoconnect().await {
-                    Ok(status) => {
-                        self.apply_wifi_status(&status);
-                        self.publish_state();
-                    }
+                    Ok(status) => self.update(|state| apply_wifi_status(state, &status)),
                     Err(error) => log::warn!("prefer_wired wifi reconnect failed: {error}"),
                 }
             }
         }
     }
 
-    fn apply_wifi_status(&mut self, status: &WifiStatus) {
-        self.state.wifi = status.state.clone();
-        self.state.wifi_networks = status.networks.clone();
-        self.state.wifi_powered = status.powered;
-    }
-
-    async fn refresh_wifi(&mut self) -> Result<WifiStatus, std::io::Error> {
+    async fn refresh_wifi(&self) -> io::Result<WifiStatus> {
         let wifi = self.wifi.status().await?;
-        self.apply_wifi_status(&wifi);
+        self.update(|state| apply_wifi_status(state, &wifi));
         Ok(wifi)
     }
 
-    async fn refresh_airplane(&mut self) -> Result<AirplaneModeState, std::io::Error> {
+    async fn refresh_airplane(&self) -> io::Result<AirplaneModeState> {
         let airplane = self.airplane.status()?;
-        self.state.airplane = airplane.clone();
+        self.update(|state| state.airplane = airplane.clone());
         Ok(airplane)
     }
 
-    pub(crate) async fn refresh_wired(&mut self) -> Result<WiredState, std::io::Error> {
+    async fn refresh_wired(&self) -> io::Result<WiredState> {
         let wired = self.wired.get_state().await?;
-        self.state.wired = wired.clone();
+        self.update(|state| state.wired = wired.clone());
         Ok(wired)
     }
 
-    async fn refresh_vpns(&mut self) -> Result<Vec<VpnState>, std::io::Error> {
+    async fn refresh_vpns(&self) -> io::Result<Vec<VpnState>> {
         let vpns = self.vpn.status().await?;
-        self.state.vpns = vpns.clone();
+        self.update(|state| state.vpns = vpns.clone());
         Ok(vpns)
     }
 
-    fn publish_state(&mut self) {
-        self.events.publish(self.state.clone());
-    }
-
-    pub(crate) async fn spawn_wired_monitor(
-        state: &SharedDaemonState,
-    ) -> Result<(), std::io::Error> {
+    pub(crate) async fn spawn_wired_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
         let (events, mut updates) = mpsc::unbounded_channel();
-        state
-            .lock()
-            .await
-            .wired
-            .spawn_property_monitor(events)
-            .await?;
+        state.wired.spawn_property_monitor(events).await?;
 
         let state = Arc::clone(state);
         tokio::spawn(async move {
             while updates.recv().await.is_some() {
-                let mut daemon = state.lock().await;
-                match daemon.refresh_wired().await {
-                    Ok(_) => daemon.publish_state(),
-                    Err(error) => log::warn!("wired refresh failed: {error}"),
+                if let Err(error) = state.refresh_wired().await {
+                    log::warn!("wired refresh failed: {error}");
                 }
-                daemon.evaluate_prefer_wired().await;
+                state.evaluate_prefer_wired().await;
             }
         });
 
         Ok(())
     }
 
-    pub(crate) async fn spawn_wifi_monitor(
-        state: &SharedDaemonState,
-    ) -> Result<(), std::io::Error> {
+    pub(crate) async fn spawn_wifi_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
         let (events, mut updates) = mpsc::unbounded_channel();
-        state
-            .lock()
-            .await
-            .wifi
-            .spawn_property_monitor(events)
-            .await?;
+        state.wifi.spawn_property_monitor(events).await?;
 
         let state = Arc::clone(state);
         tokio::spawn(async move {
             while updates.recv().await.is_some() {
-                let mut daemon = state.lock().await;
-                match daemon.refresh_wifi().await {
-                    Ok(_) => daemon.publish_state(),
-                    Err(error) => log::warn!("wifi refresh failed: {error}"),
+                if let Err(error) = state.refresh_wifi().await {
+                    log::warn!("wifi refresh failed: {error}");
                 }
-                daemon.evaluate_prefer_wired().await;
+                state.evaluate_prefer_wired().await;
             }
         });
 
         Ok(())
     }
 
-    pub(crate) async fn spawn_vpn_monitor(state: &SharedDaemonState) -> Result<(), std::io::Error> {
+    pub(crate) async fn spawn_vpn_monitor(state: &SharedDaemonState) -> Result<(), io::Error> {
         let (events, mut updates) = mpsc::unbounded_channel();
-        state.lock().await.vpn.spawn_state_monitor(events).await?;
+        state.vpn.spawn_state_monitor(events).await?;
 
         let state = Arc::clone(state);
         tokio::spawn(async move {
             while updates.recv().await.is_some() {
-                let mut daemon = state.lock().await;
-                match daemon.refresh_vpns().await {
-                    Ok(_) => daemon.publish_state(),
-                    Err(error) => log::warn!("vpn refresh failed: {error}"),
+                if let Err(error) = state.refresh_vpns().await {
+                    log::warn!("vpn refresh failed: {error}");
                 }
             }
         });
@@ -234,7 +239,43 @@ impl DaemonState {
         Ok(())
     }
 
-    async fn handle_request(&mut self, req: Request) -> Response {
+    /// Publishes a Wi-Fi operation's result and builds its response. Called
+    /// with `wifi_ops` held, so results publish in operation order.
+    fn wifi_reply(&self, id: String, action: &str, result: io::Result<WifiStatus>) -> Response {
+        match result {
+            Ok(status) => {
+                self.update(|state| apply_wifi_status(state, &status));
+                json_response(id, &status)
+            }
+            Err(error) => {
+                log::error!("{action} failed: {error}");
+                Response::error(id, wifi_error_code(&error), error.to_string())
+            }
+        }
+    }
+
+    /// Runs one airplane operation, then publishes the refreshed state.
+    async fn airplane_action(
+        &self,
+        id: String,
+        action: &str,
+        operation: impl FnOnce(&dyn AirplaneControl) -> io::Result<()>,
+    ) -> Response {
+        let _ops = self.airplane_ops.lock().await;
+        if let Err(error) = operation(self.airplane.as_ref()) {
+            log::error!("{action} failed: {error}");
+            return Response::error(id, ErrorCode::InternalError, error.to_string());
+        }
+        match self.refresh_airplane().await {
+            Ok(_) => Response::success(id, serde_json::json!({"result": "ok"})),
+            Err(error) => {
+                log::error!("{action} state refresh failed: {error}");
+                Response::error(id, ErrorCode::InternalError, error.to_string())
+            }
+        }
+    }
+
+    async fn handle_request(self: &Arc<Self>, req: Request) -> Response {
         match req.method.as_str() {
             "daemon.status" => Response::success(
                 req.id,
@@ -243,22 +284,11 @@ impl DaemonState {
                     "version": env!("CARGO_PKG_VERSION")
                 }),
             ),
-            "wifi.scan" => match self.wifi.scan().await {
-                Ok(status) => {
-                    self.apply_wifi_status(&status);
-                    self.publish_state();
-                    match serde_json::to_value(&status) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!("wifi.scan failed: {}", error);
-                    Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                }
-            },
+            "wifi.scan" => {
+                let _ops = self.wifi_ops.lock().await;
+                let result = self.wifi.scan().await;
+                self.wifi_reply(req.id, "wifi.scan", result)
+            }
             "wifi.connect" => {
                 let Some(ssid) = req.params.get("ssid").and_then(|v| v.as_str()) else {
                     return Response::error(
@@ -269,39 +299,15 @@ impl DaemonState {
                 };
                 let passphrase = req.params.get("passphrase").and_then(|v| v.as_str());
                 log::info!("wifi.connect called with ssid={}", ssid);
-                match self.wifi.connect(ssid, passphrase).await {
-                    Ok(status) => {
-                        self.apply_wifi_status(&status);
-                        self.publish_state();
-                        match serde_json::to_value(&status) {
-                            Ok(value) => Response::success(req.id, value),
-                            Err(error) => {
-                                Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        log::error!("wifi.connect failed: {}", error);
-                        Response::error(req.id, wifi_error_code(&error), error.to_string())
-                    }
-                }
+                let _ops = self.wifi_ops.lock().await;
+                let result = self.wifi.connect(ssid, passphrase).await;
+                self.wifi_reply(req.id, "wifi.connect", result)
             }
-            "wifi.disconnect" => match self.wifi.disconnect().await {
-                Ok(status) => {
-                    self.apply_wifi_status(&status);
-                    self.publish_state();
-                    match serde_json::to_value(&status) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!("wifi.disconnect failed: {}", error);
-                    Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                }
-            },
+            "wifi.disconnect" => {
+                let _ops = self.wifi_ops.lock().await;
+                let result = self.wifi.disconnect().await;
+                self.wifi_reply(req.id, "wifi.disconnect", result)
+            }
             "wifi.power" => {
                 let Some(enabled) = req.params.get("enabled").and_then(|value| value.as_bool())
                 else {
@@ -312,49 +318,17 @@ impl DaemonState {
                     );
                 };
                 log::info!("wifi.power called with enabled={}", enabled);
-                match self.wifi.set_powered(enabled).await {
-                    Ok(status) => {
-                        self.apply_wifi_status(&status);
-                        self.publish_state();
-                        match serde_json::to_value(&status) {
-                            Ok(value) => Response::success(req.id, value),
-                            Err(error) => {
-                                Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        log::error!("wifi.power failed: {}", error);
-                        Response::error(req.id, wifi_error_code(&error), error.to_string())
-                    }
-                }
+                let _ops = self.wifi_ops.lock().await;
+                let result = self.wifi.set_powered(enabled).await;
+                self.wifi_reply(req.id, "wifi.power", result)
             }
-            "wifi.autoconnect" => match self.wifi.autoconnect().await {
-                Ok(status) => {
-                    self.apply_wifi_status(&status);
-                    self.publish_state();
-                    match serde_json::to_value(&status) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!("wifi.autoconnect failed: {}", error);
-                    Response::error(req.id, wifi_error_code(&error), error.to_string())
-                }
-            },
+            "wifi.autoconnect" => {
+                let _ops = self.wifi_ops.lock().await;
+                let result = self.wifi.autoconnect().await;
+                self.wifi_reply(req.id, "wifi.autoconnect", result)
+            }
             "vpn.status" => match self.refresh_vpns().await {
-                Ok(vpns) => {
-                    self.publish_state();
-                    match serde_json::to_value(&vpns) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
+                Ok(vpns) => json_response(req.id, &vpns),
                 Err(error) => {
                     log::error!("vpn.status failed: {}", error);
                     Response::error(req.id, ErrorCode::InternalError, error.to_string())
@@ -382,126 +356,52 @@ impl DaemonState {
                     }),
                     _ => None,
                 };
+                let _ops = self.vpn_ops.lock().await;
                 let result = if up {
                     self.vpn.up(profile, credentials.as_ref()).await
                 } else {
                     self.vpn.down(profile).await
                 };
-                match result {
-                    Ok(_) => {
-                        let vpns = match self.refresh_vpns().await {
-                            Ok(vpns) => vpns,
-                            Err(error) => {
-                                log::error!("{action} state refresh failed: {}", error);
-                                return Response::error(
-                                    req.id,
-                                    ErrorCode::InternalError,
-                                    error.to_string(),
-                                );
-                            }
-                        };
-                        self.publish_state();
-                        match serde_json::to_value(&vpns) {
-                            Ok(value) => Response::success(req.id, value),
-                            Err(error) => {
-                                Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                            }
-                        }
-                    }
+                if let Err(error) = result {
+                    log::error!("{action} failed: {}", error);
+                    return Response::error(req.id, vpn_error_code(&error), error.to_string());
+                }
+                match self.refresh_vpns().await {
+                    Ok(vpns) => json_response(req.id, &vpns),
                     Err(error) => {
-                        log::error!("{action} failed: {}", error);
-                        Response::error(req.id, vpn_error_code(&error), error.to_string())
+                        log::error!("{action} state refresh failed: {}", error);
+                        Response::error(req.id, ErrorCode::InternalError, error.to_string())
                     }
                 }
             }
             "state.get" => match self.refresh_state().await {
-                Ok(()) => {
-                    let snapshot = self.events.current();
-                    match serde_json::to_value(&snapshot) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
+                Ok(()) => json_response(req.id, &self.events.current()),
                 Err(error) => {
                     log::error!("state.get failed: {}", error);
                     Response::error(req.id, ErrorCode::InternalError, error.to_string())
                 }
             },
-            "airplane.on" => match self.airplane.on() {
-                Ok(_) => match self.refresh_airplane().await {
-                    Ok(_) => {
-                        self.publish_state();
-                        Response::success(req.id, serde_json::json!({"result": "ok"}))
-                    }
-                    Err(error) => {
-                        log::error!("airplane.on state refresh failed: {}", error);
-                        Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                    }
-                },
-                Err(e) => {
-                    log::error!("airplane.on failed: {}", e);
-                    Response::error(req.id, ErrorCode::InternalError, e.to_string())
-                }
-            },
-            "airplane.off" => match self.airplane.off() {
-                Ok(_) => match self.refresh_airplane().await {
-                    Ok(_) => {
-                        self.publish_state();
-                        Response::success(req.id, serde_json::json!({"result": "ok"}))
-                    }
-                    Err(error) => {
-                        log::error!("airplane.off state refresh failed: {}", error);
-                        Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                    }
-                },
-                Err(e) => {
-                    log::error!("airplane.off failed: {}", e);
-                    Response::error(req.id, ErrorCode::InternalError, e.to_string())
-                }
-            },
-            "airplane.toggle" => match self.airplane.toggle() {
-                Ok(_) => match self.refresh_airplane().await {
-                    Ok(_) => {
-                        self.publish_state();
-                        Response::success(req.id, serde_json::json!({"result": "ok"}))
-                    }
-                    Err(error) => {
-                        log::error!("airplane.toggle state refresh failed: {}", error);
-                        Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                    }
-                },
-                Err(e) => {
-                    log::error!("airplane.toggle failed: {}", e);
-                    Response::error(req.id, ErrorCode::InternalError, e.to_string())
-                }
-            },
+            "airplane.on" => {
+                self.airplane_action(req.id, "airplane.on", |airplane| airplane.on())
+                    .await
+            }
+            "airplane.off" => {
+                self.airplane_action(req.id, "airplane.off", |airplane| airplane.off())
+                    .await
+            }
+            "airplane.toggle" => {
+                self.airplane_action(req.id, "airplane.toggle", |airplane| airplane.toggle())
+                    .await
+            }
             "airplane.status" => match self.refresh_airplane().await {
-                Ok(status) => {
-                    self.publish_state();
-                    match serde_json::to_value(&status) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
+                Ok(status) => json_response(req.id, &status),
                 Err(e) => {
                     log::error!("airplane.status failed: {}", e);
                     Response::error(req.id, ErrorCode::InternalError, e.to_string())
                 }
             },
             "wired.status" => match self.refresh_wired().await {
-                Ok(state) => {
-                    self.publish_state();
-                    match serde_json::to_value(&state) {
-                        Ok(value) => Response::success(req.id, value),
-                        Err(error) => {
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    }
-                }
+                Ok(state) => json_response(req.id, &state),
                 Err(e) => {
                     log::error!("wired.status failed: {}", e);
                     Response::error(req.id, ErrorCode::InternalError, e.to_string())
@@ -525,18 +425,16 @@ impl DaemonState {
                     interface,
                     enabled
                 );
-                match self.wired.toggle_interface(interface, enabled).await {
-                    Ok(_) => match self.refresh_wired().await {
-                        Ok(_) => {
-                            self.publish_state();
-                            Response::success(req.id, serde_json::json!({"result": "ok"}))
-                        }
-                        Err(error) => {
-                            log::error!("wired.toggle state refresh failed: {}", error);
-                            Response::error(req.id, ErrorCode::InternalError, error.to_string())
-                        }
-                    },
-                    Err(e) => Response::error(req.id, ErrorCode::InternalError, e.to_string()),
+                let _ops = self.wired_ops.lock().await;
+                if let Err(e) = self.wired.toggle_interface(interface, enabled).await {
+                    return Response::error(req.id, ErrorCode::InternalError, e.to_string());
+                }
+                match self.refresh_wired().await {
+                    Ok(_) => Response::success(req.id, serde_json::json!({"result": "ok"})),
+                    Err(error) => {
+                        log::error!("wired.toggle state refresh failed: {}", error);
+                        Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                    }
                 }
             }
             _ => Response::error(
@@ -548,24 +446,36 @@ impl DaemonState {
     }
 }
 
-fn wifi_error_code(error: &std::io::Error) -> ErrorCode {
+fn apply_wifi_status(state: &mut NettrayState, status: &WifiStatus) {
+    state.wifi = status.state.clone();
+    state.wifi_networks = status.networks.clone();
+    state.wifi_powered = status.powered;
+}
+
+fn json_response(id: String, value: &impl Serialize) -> Response {
+    match serde_json::to_value(value) {
+        Ok(value) => Response::success(id, value),
+        Err(error) => Response::error(id, ErrorCode::InternalError, error.to_string()),
+    }
+}
+
+fn wifi_error_code(error: &io::Error) -> ErrorCode {
     match error.kind() {
-        std::io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
-        std::io::ErrorKind::Unsupported => ErrorCode::UnsupportedSecurity,
+        io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
+        io::ErrorKind::Unsupported => ErrorCode::UnsupportedSecurity,
         _ => ErrorCode::InternalError,
     }
 }
 
-fn vpn_error_code(error: &std::io::Error) -> ErrorCode {
+fn vpn_error_code(error: &io::Error) -> ErrorCode {
     match error.kind() {
-        std::io::ErrorKind::InvalidInput => ErrorCode::InvalidParams,
-        std::io::ErrorKind::InvalidData => ErrorCode::InvalidParams,
-        std::io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
+        io::ErrorKind::InvalidInput => ErrorCode::InvalidParams,
+        io::ErrorKind::InvalidData => ErrorCode::InvalidParams,
+        io::ErrorKind::PermissionDenied => ErrorCode::CredentialRequired,
         _ => ErrorCode::InternalError,
     }
 }
 
 pub(crate) async fn dispatch(state: SharedDaemonState, request: Request) -> Response {
-    let mut state_guard = state.lock().await;
-    state_guard.handle_request(request).await
+    state.handle_request(request).await
 }

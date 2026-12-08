@@ -4,6 +4,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -211,15 +212,19 @@ impl WiredControl for FakeWired {
 
 #[derive(Clone)]
 struct FakeVpn {
-    up: Arc<std::sync::atomic::AtomicBool>,
+    up: Arc<AtomicBool>,
     daemon_events: Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// `vpn.up` waits for this lock, so a test can hold it to simulate a
+    /// slow handshake.
+    handshake: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FakeVpn {
     fn new() -> Self {
         Self {
-            up: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            up: Arc::new(AtomicBool::new(false)),
             daemon_events: Arc::new(tokio::sync::Mutex::new(None)),
+            handshake: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -233,7 +238,7 @@ impl FakeVpn {
     }
 
     fn set_up(&self, up: bool) {
-        self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+        self.up.store(up, Ordering::SeqCst);
         self.notify_daemon();
     }
 }
@@ -245,7 +250,7 @@ impl VpnBackend for FakeVpn {
     }
 
     async fn status(&self) -> io::Result<Vec<nettray_core::types::VpnState>> {
-        let up = self.up.load(std::sync::atomic::Ordering::SeqCst);
+        let up = self.up.load(Ordering::SeqCst);
         Ok(vec![if up {
             nettray_core::types::VpnState::Up {
                 profile: "office".to_string(),
@@ -263,6 +268,7 @@ impl VpnBackend for FakeVpn {
         _profile: &str,
         _credentials: Option<&VpnCredentials>,
     ) -> io::Result<nettray_core::types::VpnState> {
+        drop(self.handshake.lock().await);
         self.set_up(true);
         self.status()
             .await?
@@ -334,7 +340,7 @@ impl AirplaneControl for FakeAirplane {
 // ------------------------------------------------------------- harness
 
 struct Harness {
-    state: Arc<tokio::sync::Mutex<DaemonState>>,
+    state: Arc<DaemonState>,
     wifi: FakeWifi,
     wired: FakeWired,
     vpn: FakeVpn,
@@ -425,7 +431,7 @@ async fn harness(networks: Vec<WifiNetwork>, prefer_wired: bool) -> Harness {
     );
     let receiver = daemon.subscribe();
 
-    let state = Arc::new(tokio::sync::Mutex::new(daemon));
+    let state = Arc::new(daemon);
     DaemonState::spawn_wifi_monitor(&state)
         .await
         .expect("wifi monitor");
@@ -761,4 +767,41 @@ async fn airplane_toggles_through_the_fake_control() {
         matches!(state.airplane, AirplaneModeState::Off)
     })
     .await;
+}
+
+/// A slow backend operation (an OpenVPN handshake) holds only its own
+/// backend: state reads and other backends keep answering meanwhile.
+#[tokio::test]
+async fn a_slow_vpn_handshake_does_not_block_other_requests() {
+    let harness = harness(Vec::new(), false).await;
+    let handshake = harness.vpn.handshake.lock().await;
+
+    let state = Arc::clone(&harness.state);
+    let pending_up = tokio::spawn(async move {
+        dispatch(
+            state,
+            Request::new("vpn.up", serde_json::json!({"profile": "office"})),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!pending_up.is_finished(), "vpn.up waits for the handshake");
+
+    let others = async {
+        let state = request(&harness, "state.get", serde_json::Value::Null).await;
+        let airplane = request(&harness, "airplane.toggle", serde_json::Value::Null).await;
+        (state, airplane)
+    };
+    let (state, airplane) = tokio::time::timeout(Duration::from_secs(1), others)
+        .await
+        .expect("state.get and airplane.toggle must not wait for vpn.up");
+    assert!(state.error.is_none());
+    assert!(airplane.error.is_none());
+
+    drop(handshake);
+    let response = pending_up.await.expect("vpn.up task");
+    assert!(
+        response.error.is_none(),
+        "vpn.up completes after the handshake"
+    );
 }

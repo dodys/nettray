@@ -35,7 +35,7 @@ pub struct AirplaneMode {
 
 /// Airplane-mode control surface, so the daemon can be built with fake
 /// implementations in tests (see `integration_tests`).
-pub trait AirplaneControl: Send {
+pub trait AirplaneControl: Send + Sync {
     fn status(&self) -> Result<AirplaneModeState, io::Error>;
     fn on(&self) -> Result<(), io::Error>;
     fn off(&self) -> Result<(), io::Error>;
