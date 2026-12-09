@@ -26,13 +26,11 @@ _libexecdir="/usr/lib/$pkgname"
 
 prepare() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target="$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export NETTRAY_LIBEXEC_DIR="$_libexecdir"
   cargo build --frozen --release --workspace
@@ -40,7 +38,6 @@ build() {
 
 check() {
   cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
   cargo test --frozen --workspace
 }
 
