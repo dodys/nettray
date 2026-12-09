@@ -30,21 +30,26 @@ paru -S nettray
 sudo systemctl enable --now nettray-daemon.service
 ```
 
-The package installs `nettray-daemon`, `nettray-tray`, `nettray-cli`, the
-systemd unit, and a commented default `/etc/nettray/config.toml`.
+The package installs `nettray` in `/usr/bin`, the daemon and tray binaries
+in `/usr/lib/nettray` (run them as `nettray --daemon` and `nettray --tray`),
+the systemd unit, a tray autostart entry in `/etc/xdg/autostart`, and a
+commented default `/etc/nettray/config.toml`.
 
 ## From source
 
 ```bash
 git clone https://github.com/dodys/nettray
 cd nettray
-cargo build --locked --release --workspace
+libexec=/usr/lib/nettray   # e.g. /usr/libexec/nettray on Fedora
+NETTRAY_LIBEXEC_DIR=$libexec cargo build --locked --release --workspace
 
-sudo install -Dm755 target/release/nettray-daemon /usr/bin/nettray-daemon
-sudo install -Dm755 target/release/nettray-tray /usr/bin/nettray-tray
-sudo install -Dm755 target/release/nettray-cli /usr/bin/nettray-cli
-sudo install -Dm644 packaging/systemd/nettray-daemon.service \
-  /usr/lib/systemd/system/nettray-daemon.service
+sudo install -Dm755 target/release/nettray /usr/bin/nettray
+sudo install -Dm755 target/release/nettray-daemon "$libexec/nettray-daemon"
+sudo install -Dm755 target/release/nettray-tray "$libexec/nettray-tray"
+sed "s|@LIBEXEC_DIR@|$libexec|" packaging/systemd/nettray-daemon.service |
+  sudo install -Dm644 /dev/stdin /usr/lib/systemd/system/nettray-daemon.service
+sudo install -Dm644 packaging/xdg/nettray-tray.desktop \
+  /etc/xdg/autostart/nettray-tray.desktop
 sudo install -Dm644 packaging/config.toml /etc/nettray/config.toml
 
 sudo systemctl enable --now nettray-daemon.service
@@ -87,12 +92,17 @@ lease stable across iwd's roaming. Do **not** also set iwd's
 
 ## Running the tray
 
-`nettray-tray` runs in your desktop session (autostart entry or your
-compositor's config — e.g. Hyprland's `exec-once`):
+The tray runs in your desktop session. The package's autostart entry
+(`/etc/xdg/autostart/nettray-tray.desktop`) starts it at login in desktops
+that run XDG autostart entries; elsewhere start it from your compositor's
+config (e.g. Hyprland's `exec-once`):
 
 ```bash
-nettray-tray &
+nettray --tray &
 ```
+
+To turn the autostart off for one user, copy the entry to
+`~/.config/autostart/` and add `Hidden=true`.
 
 It connects to the daemon, subscribes to state events, and reconnects with
 backoff if the daemon restarts. Without a daemon it shows an offline menu.
@@ -139,14 +149,14 @@ config_dir = "/etc/openvpn/client"
 
 ## Upgrades
 
-`sudo pkill nettray-daemon` **before** replacing the binary, then start the
+`sudo pkill nettray-daemon` **before** replacing the binaries, then start the
 new daemon. The old process keeps serving the socket file if you skip this,
 and you end up with two daemons and confusing mixed state.
 
 ## Troubleshooting
 
 - **Tray shows nothing:** check for an SNI host; check the tray log
-  (`RUST_LOG=debug nettray-tray`).
+  (`RUST_LOG=debug nettray --tray`).
 - **Daemon unreachable:** `systemctl status nettray-daemon`, socket
   permissions (`ls -l /run/nettray/nettray.sock`), stale instances
   (`pgrep nettray-daemon`).

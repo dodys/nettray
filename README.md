@@ -3,15 +3,16 @@
 # nettray
 
 A Linux network status system tray — Wi-Fi, wired, VPN, and airplane mode —
-built as three small pieces:
+built as three small pieces behind one command, `nettray`:
 
-- **`nettray-daemon`** — a system service that owns *all* backends: iwd
-  (Wi-Fi), systemd-networkd + rtnetlink (wired), WireGuard and OpenVPN
+- **The daemon** (`nettray --daemon`, run by systemd as
+  `nettray-daemon.service`) — a system service that owns *all* backends:
+  iwd (Wi-Fi), systemd-networkd + rtnetlink (wired), WireGuard and OpenVPN
   (VPN), and rfkill (airplane mode).
-- **`nettray-tray`** — a systray app (StatusNotifierItem) that renders the
-  daemon's state and sends actions back.
-- **`nettray-cli`** — a scripting-friendly CLI that talks to the same
-  daemon.
+- **The tray** (`nettray --tray`) — a systray app (StatusNotifierItem) that
+  renders the daemon's state and sends actions back.
+- **The CLI** (`nettray <command>`) — a scripting-friendly client of the
+  same daemon.
 
 Tray and CLI never touch iwd, networkd, netlink, or rfkill directly. They
 speak versioned JSON over a Unix socket at `/run/nettray/nettray.sock`
@@ -19,10 +20,9 @@ speak versioned JSON over a Unix socket at `/run/nettray/nettray.sock`
 boundary). The protocol is documented in [`docs/ipc.md`](docs/ipc.md).
 
 ```
-nettray-tray ─┐
-              ├─ JSON over UDS ─► nettray-daemon ─► iwd / networkd /
-nettray-cli  ─┘                                   rtnetlink / rfkill /
-                                                  wireguard / openvpn
+tray ─┐
+      ├─ JSON over UDS ─► daemon ─► iwd / networkd / rtnetlink /
+CLI  ─┘                             rfkill / wireguard / openvpn
 ```
 
 ## Features
@@ -58,8 +58,8 @@ does not expose portal state or a portal URL).
 # daemon (root: rfkill, netlink, system D-Bus)
 sudo systemctl enable --now nettray-daemon.service
 
-# tray (in your desktop session)
-nettray-tray &
+# tray (the package starts it at login; to start it by hand)
+nettray --tray &
 
 # cli
 nettray state

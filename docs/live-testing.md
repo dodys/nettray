@@ -12,13 +12,13 @@ cargo build --release --workspace
 # Kill ALL daemon instances first: the manual bind removes the socket file but
 # a stale listener keeps serving it, which causes confusing mixed state.
 sudo pkill nettray-daemon
-sudo NETTRAY_SOCK=/run/nettray/nettray.sock RUST_LOG=info ./target/release/nettray-daemon &
+sudo NETTRAY_SOCK=/run/nettray/nettray.sock RUST_LOG=info ./target/release/nettray --daemon &
 
 # Let your desktop user reach the root-owned socket:
 sudo chgrp wheel /run/nettray/nettray.sock   # if your user is in wheel
 
-RUST_LOG=debug ./target/release/nettray-tray
-NETTRAY_SOCK=/run/nettray/nettray.sock ./target/release/nettray-cli state
+RUST_LOG=debug ./target/release/nettray --tray
+NETTRAY_SOCK=/run/nettray/nettray.sock ./target/release/nettray state
 ```
 
 The tray needs a session D-Bus and an SNI host (ironbar, Plasma, GNOME with
@@ -26,7 +26,7 @@ AppIndicator).
 
 ## Airplane mode
 
-1. `nettray-cli airplane status` matches the WLAN state in `rfkill list`.
+1. `nettray airplane status` matches the WLAN state in `rfkill list`.
 2. `airplane on`: every WLAN device is soft-blocked, Bluetooth is untouched,
    and `/var/lib/nettray/state.json` is written.
 3. `airplane off`: only the WLAN devices nettray blocked are unblocked.
@@ -69,7 +69,7 @@ AppIndicator).
 
 ### Radio power
 
-1. `nettray-cli wifi power off`: `state` shows `wifi_powered: false`, the
+1. `nettray wifi power off`: `state` shows `wifi_powered: false`, the
    network list empties and the tray's scan item is disabled.
 2. `wifi power on`: the radio comes back without using `iwctl`.
 3. `wifi power on` while already on is a no-op.
@@ -90,9 +90,9 @@ AppIndicator).
 ## Daemon responsiveness
 
 1. During a long operation (a `wifi scan`, or `vpn up` on an OpenVPN
-   profile still handshaking), `nettray-cli state` and the tray's other
+   profile still handshaking), `nettray state` and the tray's other
    controls keep answering.
-2. Stop networkd (`sudo systemctl stop systemd-networkd`): `nettray-cli
+2. Stop networkd (`sudo systemctl stop systemd-networkd`): `nettray
    state` still answers, with the last known wired state, and the daemon
    logs `wired refresh failed`.
 
@@ -200,9 +200,14 @@ makepkg -f
 sudo pacman -U nettray-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-1. The binaries, the systemd unit, `/etc/nettray/config.toml` and the
-   license are installed, and the install script prints its notes.
-2. The installed `nettray-daemon.service` starts and serves the socket.
-3. `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
+1. `nettray` is in `/usr/bin`, the daemon and tray are in
+   `/usr/lib/nettray`, and the systemd unit, the autostart entry,
+   `/etc/nettray/config.toml` and the license are installed. The install
+   script prints its notes.
+2. The installed `nettray-daemon.service` starts and serves the socket;
+   its `ExecStart` is `/usr/lib/nettray/nettray-daemon`.
+3. `nettray --tray` from a terminal starts the installed tray, and logging
+   in to a desktop session that runs XDG autostart entries starts it too.
+4. `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
    removes it). `/var/lib/nettray/state.json` is created at runtime and is
    not owned by the package.
