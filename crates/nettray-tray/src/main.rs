@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: MIT
-mod client;
 mod icons;
 mod passphrase;
 mod tray;
 mod view;
 
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use ksni::Handle;
 use ksni::TrayMethods;
-use nettray_core::ipc::Request;
+use nettray_core::client::{Client, ClientError};
+use nettray_core::ipc::{ErrorCode, Request};
 use nettray_core::state::StateSnapshot;
 use nettray_core::types::VpnKind;
 use serde_json::Value;
@@ -19,7 +18,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 
-use crate::client::{Client, ClientError};
 use crate::tray::{Action, TrayState};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -41,11 +39,11 @@ async fn main() -> ExitCode {
         log::debug!("embedded icon theme installed at {path}");
     }
 
-    let socket_path = client::socket_path();
+    let client = Client::from_env();
 
     // Fetch the state before registering the tray so the first icon and
     // menu the SNI host sees are already accurate.
-    let initial = initial_state(&socket_path).await;
+    let initial = initial_state(&client).await;
     if initial.is_none() {
         log::warn!("daemon unreachable at startup; starting offline");
     }
@@ -70,9 +68,9 @@ async fn main() -> ExitCode {
     // to the updater task, which owns all tray mutations.
     let (snapshots_tx, snapshots_rx) = unbounded_channel();
     let updater = tokio::spawn(state_updater(handle.clone(), snapshots_rx));
-    let worker = tokio::spawn(action_worker(socket_path.clone(), actions_rx, quit_tx));
+    let worker = tokio::spawn(action_worker(client.clone(), actions_rx, quit_tx));
     let subscription = tokio::spawn(subscription_loop(
-        socket_path,
+        client,
         handle.clone(),
         snapshots_tx.clone(),
     ));
@@ -93,24 +91,23 @@ async fn main() -> ExitCode {
 
 /// Fetches the current snapshot with a short timeout; `None` when the
 /// daemon is unreachable so the tray can still start offline.
-async fn initial_state(socket_path: &Path) -> Option<StateSnapshot> {
-    let response = Client::new(socket_path)
+async fn initial_state(client: &Client) -> Option<StateSnapshot> {
+    let result = client
         .request(
             Request::new("state.get", Value::Null),
             STARTUP_STATE_TIMEOUT,
         )
         .await
         .ok()?;
-    serde_json::from_value(response.result?).ok()
+    serde_json::from_value(result).ok()
 }
 
 /// Keeps the tray connected to the daemon, reconnecting with backoff.
 async fn subscription_loop(
-    socket_path: PathBuf,
+    client: Client,
     handle: Handle<TrayState>,
     snapshots_tx: UnboundedSender<StateSnapshot>,
 ) {
-    let client = Client::new(socket_path);
     let (connected_tx, mut connected_rx) = watch::channel(false);
     let mut delay = INITIAL_RECONNECT_DELAY;
 
@@ -171,8 +168,8 @@ async fn vpn_toggle(client: &Client, profile: &str, kind: VpnKind, up: bool) {
         serde_json::json!({ "profile": profile, "kind": kind }),
     );
     let result = match client.request(request, VPN_TIMEOUT).await {
-        Ok(response) => Ok(response),
-        Err(error) if up && error.is_daemon_code("credential_required") => {
+        Ok(result) => Ok(result),
+        Err(error) if up && needs_credentials(&error) => {
             // Auth profile: ask via dialog, then retry with credentials.
             match passphrase::prompt_credentials(profile).await {
                 Ok((username, password)) => {
@@ -205,12 +202,10 @@ async fn vpn_toggle(client: &Client, profile: &str, kind: VpnKind, up: bool) {
 
 /// Performs menu actions over the daemon socket, one connection per request.
 async fn action_worker(
-    socket_path: PathBuf,
+    client: Client,
     mut actions_rx: UnboundedReceiver<Action>,
     quit_tx: oneshot::Sender<()>,
 ) {
-    let client = Client::new(socket_path);
-
     while let Some(action) = actions_rx.recv().await {
         match action {
             Action::VpnToggle { profile, kind, up } => {
@@ -292,7 +287,7 @@ async fn action_worker(
 async fn connect_wifi(client: &Client, ssid: &str) -> Result<(), ClientError> {
     let request = Request::new("wifi.connect", serde_json::json!({"ssid": ssid}));
     match client.request(request, CONNECT_TIMEOUT).await {
-        Err(error) if error.is_daemon_code("credential_required") => {
+        Err(error) if needs_credentials(&error) => {
             log::info!("credential required for {ssid}; opening passphrase dialog");
             let passphrase = passphrase::prompt_passphrase(ssid).await.map_err(|error| {
                 log::warn!("passphrase prompt failed: {error}");
@@ -309,5 +304,32 @@ async fn connect_wifi(client: &Client, ssid: &str) -> Result<(), ClientError> {
             Ok(())
         }
         other => other.map(|_| ()),
+    }
+}
+
+/// Whether the daemon asked for credentials before it can go on.
+fn needs_credentials(error: &ClientError) -> bool {
+    error.daemon_code() == Some(&ErrorCode::CredentialRequired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nettray_core::ipc::ErrorResponse;
+
+    fn daemon_error(code: ErrorCode) -> ClientError {
+        ClientError::Daemon(ErrorResponse {
+            code,
+            message: "message".to_string(),
+        })
+    }
+
+    #[test]
+    fn only_credential_required_opens_a_prompt() {
+        assert!(needs_credentials(&daemon_error(
+            ErrorCode::CredentialRequired
+        )));
+        assert!(!needs_credentials(&daemon_error(ErrorCode::InvalidParams)));
+        assert!(!needs_credentials(&ClientError::DaemonUnreachable));
     }
 }
