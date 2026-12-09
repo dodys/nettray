@@ -228,6 +228,23 @@ impl CliError {
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Exit code for arguments clap rejects (`2` already means the daemon is
+/// unreachable).
+const EXIT_BAD_ARGS: u8 = 3;
+
+/// Parses the command line; `--help` and `--version` print and exit 0,
+/// rejected arguments print and exit `EXIT_BAD_ARGS`.
+fn parse_args() -> Result<Cli, ExitCode> {
+    Cli::try_parse().map_err(|error| {
+        let _ = error.print();
+        if error.use_stderr() {
+            ExitCode::from(EXIT_BAD_ARGS)
+        } else {
+            ExitCode::SUCCESS
+        }
+    })
+}
+
 async fn send_request_with_timeout(
     request: Request,
     response_timeout: Duration,
@@ -287,7 +304,10 @@ where
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match parse_args() {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
     let json = cli.json;
 
     let result = match cli.command {
