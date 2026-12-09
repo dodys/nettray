@@ -12,6 +12,7 @@ makedepends=(cargo)
 optdepends=(
   'iwd: Wi-Fi backend'
   'systemd-networkd: wired backend'
+  'openvpn: OpenVPN profiles'
   'zenity: GTK passphrase dialog for the tray'
   'kdialog: fallback passphrase dialog for the tray'
 )
