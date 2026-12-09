@@ -28,6 +28,10 @@ cargo test --locked --workspace
 - The tray and the CLI never talk to iwd, networkd, netlink, rfkill or VPN
   tools directly. Every backend lives in the daemon; clients only speak the
   IPC protocol.
+- Clients reach the daemon through the shared client in
+  `crates/nettray-core/src/client.rs` (socket lookup, timeouts, version and
+  request-ID checks, daemon errors). Do not open the socket or check
+  responses by hand in the CLI or the tray.
 - The IPC contract is documented in [`docs/ipc.md`](docs/ipc.md). Keep it in
   sync with `crates/nettray-core/src/ipc.rs` and the daemon's request
   dispatch whenever a method, parameter, error code or state field changes.
