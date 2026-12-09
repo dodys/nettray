@@ -483,14 +483,15 @@ impl WifiBackend for IwdWifiBackend {
             })?
             .clone();
 
+        // Validate before storing the passphrase: a rejected network must
+        // not leave it behind in the agent's map.
+        validate_connect_security(&network, passphrase)?;
         if let Some(passphrase) = passphrase {
             self.credentials
                 .lock()
                 .await
                 .insert(network.path.clone(), passphrase.to_string());
         }
-
-        validate_connect_security(&network, passphrase)?;
 
         let proxy = self.network_proxy(&network.path).await?;
         let result = proxy
