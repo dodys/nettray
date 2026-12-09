@@ -2,7 +2,9 @@
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, Status, ToolTip, Tray};
 use nettray_core::state::StateSnapshot;
-use nettray_core::types::{AirplaneModeState, NettrayState, VpnState, WifiNetwork, WifiState};
+use nettray_core::types::{
+    AirplaneModeState, NettrayState, VpnKind, VpnState, WifiNetwork, WifiState,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::icons;
@@ -21,6 +23,7 @@ pub enum Action {
     },
     VpnToggle {
         profile: String,
+        kind: VpnKind,
         up: bool,
     },
     Quit,
@@ -160,24 +163,21 @@ impl TrayState {
     /// VPN profile levers: one entry per profile in the config directory,
     /// flipping it up or down.
     fn vpn_submenu(&self) -> MenuItem<Self> {
-        let mut profiles: Vec<(String, bool)> = self
-            .state()
-            .vpns
-            .iter()
-            .map(|vpn| match vpn {
-                VpnState::Up { profile, .. } => (profile.clone(), true),
-                VpnState::Down { profile } => (profile.clone(), false),
-            })
-            .collect();
-        profiles.sort();
+        let vpns = &self.state().vpns;
+        let mut profiles: Vec<&VpnState> = vpns.iter().collect();
+        profiles.sort_by_key(|vpn| (vpn.profile(), vpn.kind()));
 
         let items: Vec<MenuItem<Self>> = profiles
             .into_iter()
-            .map(|(profile, up)| {
+            .map(|vpn| {
                 self.action_item(
-                    &view::lever_label(&profile, up),
+                    &view::lever_label(&view::vpn_name(vpns, vpn), vpn.is_up()),
                     self.daemon_connected,
-                    Action::VpnToggle { profile, up: !up },
+                    Action::VpnToggle {
+                        profile: vpn.profile().to_string(),
+                        kind: vpn.kind(),
+                        up: !vpn.is_up(),
+                    },
                 )
             })
             .collect();
@@ -642,6 +642,7 @@ mod tests {
         let vpns = vec![
             VpnState::Down {
                 profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::OpenVPN,
             },
             VpnState::Up {
                 profile: "home".to_string(),
@@ -659,6 +660,7 @@ mod tests {
         let vpns = vec![
             VpnState::Down {
                 profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::OpenVPN,
             },
             VpnState::Up {
                 profile: "home".to_string(),
@@ -672,6 +674,7 @@ mod tests {
             vec![
                 VpnState::Down {
                     profile: "office".to_string(),
+                    kind: nettray_core::types::VpnKind::OpenVPN,
                 },
                 VpnState::Up {
                     profile: "home".to_string(),
@@ -687,11 +690,42 @@ mod tests {
 
         assert!(matches!(
             actions.try_recv(),
-            Ok(Action::VpnToggle { ref profile, up: false }) if profile == "home"
+            Ok(Action::VpnToggle { ref profile, kind: VpnKind::WireGuard, up: false })
+                if profile == "home"
         ));
         assert!(matches!(
             actions.try_recv(),
-            Ok(Action::VpnToggle { ref profile, up: true }) if profile == "office"
+            Ok(Action::VpnToggle { ref profile, kind: VpnKind::OpenVPN, up: true })
+                if profile == "office"
+        ));
+    }
+
+    #[test]
+    fn a_shared_vpn_name_gets_one_lever_per_kind() {
+        let vpns = vec![
+            VpnState::Down {
+                profile: "office".to_string(),
+                kind: VpnKind::OpenVPN,
+            },
+            VpnState::Up {
+                profile: "office".to_string(),
+                kind: VpnKind::WireGuard,
+            },
+        ];
+        let (tray, mut actions) = test_tray_with_power(Vec::new(), None, vpns.clone(), true, true);
+        let mut target = test_tray_with_power(Vec::new(), None, vpns, true, true).0;
+
+        let vpn_labels = labels(&vpn_submenu(tray.build_menu()));
+        assert_eq!(
+            vpn_labels,
+            ["office (WireGuard): On  ──●", "office (OpenVPN): Off ○──"]
+        );
+
+        click(tray.build_menu(), "office (OpenVPN): Off ○──", &mut target);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::VpnToggle { ref profile, kind: VpnKind::OpenVPN, up: true })
+                if profile == "office"
         ));
     }
 

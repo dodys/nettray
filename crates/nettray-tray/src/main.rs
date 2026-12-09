@@ -13,6 +13,7 @@ use ksni::Handle;
 use ksni::TrayMethods;
 use nettray_core::ipc::Request;
 use nettray_core::state::StateSnapshot;
+use nettray_core::types::VpnKind;
 use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
@@ -161,11 +162,14 @@ async fn state_updater(
 
 /// Toggles a VPN profile, prompting for credentials when the daemon
 /// reports the profile requires authentication.
-async fn vpn_toggle(client: &Client, profile: &str, up: bool) {
+async fn vpn_toggle(client: &Client, profile: &str, kind: VpnKind, up: bool) {
     let method = if up { "vpn.up" } else { "vpn.down" };
-    log::info!("tray action: {method} profile={profile}");
+    log::info!("tray action: {method} profile={profile} kind={kind:?}");
 
-    let request = Request::new(method, serde_json::json!({ "profile": profile }));
+    let request = Request::new(
+        method,
+        serde_json::json!({ "profile": profile, "kind": kind }),
+    );
     let result = match client.request(request, VPN_TIMEOUT).await {
         Ok(response) => Ok(response),
         Err(error) if up && error.is_daemon_code("credential_required") => {
@@ -177,6 +181,7 @@ async fn vpn_toggle(client: &Client, profile: &str, up: bool) {
                         method,
                         serde_json::json!({
                             "profile": profile,
+                            "kind": kind,
                             "username": username,
                             "password": password,
                         }),
@@ -208,8 +213,8 @@ async fn action_worker(
 
     while let Some(action) = actions_rx.recv().await {
         match action {
-            Action::VpnToggle { profile, up } => {
-                vpn_toggle(&client, &profile, up).await;
+            Action::VpnToggle { profile, kind, up } => {
+                vpn_toggle(&client, &profile, kind, up).await;
             }
             Action::Quit => {
                 log::info!("tray action: quit");
