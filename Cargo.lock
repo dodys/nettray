@@ -976,7 +976,6 @@ dependencies = [
  "log",
  "nettray-core",
  "serde_json",
- "thiserror 1.0.69",
  "tokio",
 ]
 
