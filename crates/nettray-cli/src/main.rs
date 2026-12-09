@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: MIT
 use clap::{CommandFactory as _, Parser, Subcommand};
-use nettray_core::framing::IpcFramed;
-use nettray_core::ipc::{
-    DEFAULT_SOCKET_PATH, ErrorCode, ErrorResponse, IPC_VERSION, Request, Response,
-};
+use nettray_core::client::{Client, ClientError};
+use nettray_core::ipc::{ErrorCode, Request};
 use std::io::Write as _;
 use std::process::ExitCode;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::UnixStream;
-use tokio::time::timeout;
 
 mod launch;
 
@@ -179,62 +174,21 @@ enum WiredAction {
     },
 }
 
-#[derive(thiserror::Error, Debug)]
-enum CliError {
-    #[error("Daemon unreachable")]
-    DaemonUnreachable,
-    #[error("Version mismatch")]
-    VersionMismatch,
-    #[error("Method not found")]
-    MethodNotFound,
-    #[error("Invalid parameters")]
-    InvalidParams,
-    #[error("Credential required")]
-    CredentialRequired,
-    #[error("Unsupported network security")]
-    UnsupportedSecurity,
-    #[error("Internal error: {0}")]
-    InternalError(String),
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("Timeout")]
-    Timeout,
-    #[error("Daemon closed the connection without a response")]
-    ConnectionClosed,
-    #[error("Response ID mismatch: expected {expected}, got {actual}")]
-    ResponseIdMismatch { expected: String, actual: String },
-}
-
-impl CliError {
-    /// The snake_case wire code for this error, used by `--json` output.
-    fn wire_code(&self) -> &'static str {
-        match self {
-            CliError::DaemonUnreachable => "daemon_unreachable",
-            CliError::VersionMismatch => "version_mismatch",
-            CliError::MethodNotFound => "method_not_found",
-            CliError::InvalidParams => "invalid_params",
-            CliError::CredentialRequired => "credential_required",
-            CliError::UnsupportedSecurity => "unsupported_security",
-            _ => "internal_error",
-        }
-    }
-
-    fn from_daemon_error(err: &ErrorResponse) -> Self {
-        match &err.code {
-            ErrorCode::DaemonUnreachable => CliError::DaemonUnreachable,
-            ErrorCode::VersionMismatch => CliError::VersionMismatch,
-            ErrorCode::MethodNotFound => CliError::MethodNotFound,
-            ErrorCode::InvalidParams => CliError::InvalidParams,
-            ErrorCode::CredentialRequired => CliError::CredentialRequired,
-            ErrorCode::UnsupportedSecurity => CliError::UnsupportedSecurity,
-            _ => CliError::InternalError(err.message.clone()),
-        }
-    }
-}
-
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sends one request to the daemon named by `NETTRAY_SOCK` (or the default
+/// socket) and returns its result.
+async fn send_request(
+    request: Request,
+    response_timeout: Duration,
+) -> Result<serde_json::Value, ClientError> {
+    Client::from_env().request(request, response_timeout).await
+}
+
+/// Whether the daemon asked for credentials before it can go on.
+fn needs_credentials(error: &ClientError) -> bool {
+    error.daemon_code() == Some(&ErrorCode::CredentialRequired)
+}
 
 /// Exit code for arguments clap rejects (`2` already means the daemon is
 /// unreachable).
@@ -292,63 +246,6 @@ fn parse_args() -> Result<Mode, ExitCode> {
 fn run(binary: &str) -> ExitCode {
     eprintln!("Error: {}", launch::exec(binary));
     ExitCode::FAILURE
-}
-
-async fn send_request_with_timeout(
-    request: Request,
-    response_timeout: Duration,
-) -> Result<Response, CliError> {
-    let socket_path =
-        std::env::var("NETTRAY_SOCK").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
-
-    let stream = timeout(Duration::from_secs(5), UnixStream::connect(socket_path))
-        .await
-        .map_err(|_| CliError::Timeout)?
-        .map_err(|_| CliError::DaemonUnreachable)?;
-
-    exchange(stream, &request, response_timeout).await
-}
-
-async fn exchange<S>(
-    stream: S,
-    request: &Request,
-    response_timeout: Duration,
-) -> Result<Response, CliError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut transport = IpcFramed::new(stream);
-    let request_frame = serde_json::to_string(request)?;
-
-    timeout(
-        Duration::from_secs(5),
-        transport.write_frame(&request_frame),
-    )
-    .await
-    .map_err(|_| CliError::Timeout)?
-    .map_err(CliError::Io)?;
-
-    let response_frame = timeout(response_timeout, transport.read_frame())
-        .await
-        .map_err(|_| CliError::Timeout)?
-        .map_err(CliError::Io)?
-        .ok_or(CliError::ConnectionClosed)?;
-    let response: Response = serde_json::from_str(&response_frame)?;
-
-    if response.v != IPC_VERSION {
-        return Err(CliError::VersionMismatch);
-    }
-    if response.id != request.id {
-        return Err(CliError::ResponseIdMismatch {
-            expected: request.id.clone(),
-            actual: response.id,
-        });
-    }
-    if let Some(err) = &response.error {
-        return Err(CliError::from_daemon_error(err));
-    }
-
-    Ok(response)
 }
 
 #[tokio::main]
@@ -552,9 +449,9 @@ async fn vpn_up(profile: &str, kind: Option<VpnKindArg>, auth_stdin: bool, json:
     }
 
     let request = Request::new("vpn.up", params);
-    match send_request_with_timeout(request, Duration::from_secs(35)).await {
+    match send_request(request, Duration::from_secs(35)).await {
         Ok(response) => finish(response, json, render_vpns),
-        Err(CliError::CredentialRequired) => {
+        Err(error) if needs_credentials(&error) => {
             // Auth profile: prompt and retry with credentials.
             match read_vpn_credentials() {
                 Ok((username, password)) => {
@@ -562,7 +459,7 @@ async fn vpn_up(profile: &str, kind: Option<VpnKindArg>, auth_stdin: bool, json:
                     params["username"] = serde_json::json!(username);
                     params["password"] = serde_json::json!(password);
                     let request = Request::new("vpn.up", params);
-                    match send_request_with_timeout(request, Duration::from_secs(35)).await {
+                    match send_request(request, Duration::from_secs(35)).await {
                         Ok(response) => finish(response, json, render_vpns),
                         Err(error) => print_cli_error(json, &error),
                     }
@@ -598,20 +495,12 @@ fn read_vpn_credentials() -> Result<(String, String), std::io::Error> {
     Ok((username, password))
 }
 
-/// Prints one response and returns the process exit code.
-fn finish(response: Response, json: bool, render: impl FnOnce(&serde_json::Value) -> String) -> u8 {
-    let Some(result) = response.result else {
-        return print_cli_error(
-            json,
-            &CliError::InternalError(
-                response
-                    .error
-                    .map(|error| error.message)
-                    .unwrap_or_else(|| "empty response".to_string()),
-            ),
-        );
-    };
-
+/// Prints one result and returns the process exit code.
+fn finish(
+    result: serde_json::Value,
+    json: bool,
+    render: impl FnOnce(&serde_json::Value) -> String,
+) -> u8 {
     if json {
         println!(
             "{}",
@@ -623,23 +512,33 @@ fn finish(response: Response, json: bool, render: impl FnOnce(&serde_json::Value
     0
 }
 
-/// Prints one transport/daemon error and returns the process exit code.
-fn print_cli_error(json: bool, error: &CliError) -> u8 {
+/// The line printed on stderr for an error: `Error: <message>`, or with
+/// `--json` an object carrying the snake_case code and the message. A
+/// daemon error keeps the daemon's own message.
+fn error_line(json: bool, error: &ClientError) -> String {
     if json {
-        eprintln!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "error": { "code": error.wire_code(), "message": error.to_string() }
-            }))
-            .expect("serializable error")
-        );
+        serde_json::to_string(&serde_json::json!({
+            "error": { "code": error.code(), "message": error.to_string() }
+        }))
+        .expect("serializable error")
     } else {
-        eprintln!("Error: {error}");
+        format!("Error: {error}")
     }
-    match error {
-        CliError::DaemonUnreachable => 2,
+}
+
+/// The exit code for an error: `2` when the daemon is unreachable, `1`
+/// for any other failure.
+fn error_exit_code(error: &ClientError) -> u8 {
+    match error.code() {
+        ErrorCode::DaemonUnreachable => 2,
         _ => 1,
     }
+}
+
+/// Prints one transport/daemon error and returns the process exit code.
+fn print_cli_error(json: bool, error: &ClientError) -> u8 {
+    eprintln!("{}", error_line(json, error));
+    error_exit_code(error)
 }
 
 /// Sends one request, prints the outcome (human or JSON), returns the code.
@@ -649,7 +548,7 @@ async fn request_fmt(
     json: bool,
     render: impl FnOnce(&serde_json::Value) -> String + Send,
 ) -> u8 {
-    match send_request_with_timeout(request, response_timeout).await {
+    match send_request(request, response_timeout).await {
         Ok(response) => finish(response, json, render),
         Err(error) => print_cli_error(json, &error),
     }
@@ -682,9 +581,9 @@ fn read_passphrase(ssid: &str, from_stdin: bool) -> Result<String, std::io::Erro
 
 async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64, json: bool) -> u8 {
     let request = Request::new("wifi.connect", serde_json::json!({ "ssid": ssid }));
-    match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+    match send_request(request, Duration::from_secs(wait)).await {
         Ok(response) => finish(response, json, render_wifi_status),
-        Err(CliError::CredentialRequired) => {
+        Err(error) if needs_credentials(&error) => {
             let passphrase = match read_passphrase(&ssid, passphrase_stdin) {
                 Ok(passphrase) => passphrase,
                 Err(error) => {
@@ -697,7 +596,7 @@ async fn connect_wifi(ssid: String, passphrase_stdin: bool, wait: u64, json: boo
                 "wifi.connect",
                 serde_json::json!({ "ssid": ssid, "passphrase": passphrase }),
             );
-            match send_request_with_timeout(request, Duration::from_secs(wait)).await {
+            match send_request(request, Duration::from_secs(wait)).await {
                 Ok(response) => finish(response, json, render_wifi_status),
                 Err(error) => print_cli_error(json, &error),
             }
@@ -1105,77 +1004,65 @@ mod tests {
         assert!(render_state(&result).contains("\"unexpected\""));
     }
 
+    fn daemon_error(code: ErrorCode, message: &str) -> ClientError {
+        ClientError::Daemon(nettray_core::ipc::ErrorResponse {
+            code,
+            message: message.to_string(),
+        })
+    }
+
     #[test]
-    fn error_wire_codes_cover_the_kinds() {
+    fn a_daemon_error_prints_the_daemon_message() {
+        let error = daemon_error(
+            ErrorCode::InvalidParams,
+            "office exists as WireGuard and OpenVPN; specify its kind",
+        );
+
         assert_eq!(
-            CliError::DaemonUnreachable.wire_code(),
-            "daemon_unreachable"
+            error_line(false, &error),
+            "Error: office exists as WireGuard and OpenVPN; specify its kind"
         );
         assert_eq!(
-            CliError::CredentialRequired.wire_code(),
-            "credential_required"
+            error_line(true, &error),
+            r#"{"error":{"code":"invalid_params","message":"office exists as WireGuard and OpenVPN; specify its kind"}}"#
         );
+        assert_eq!(error_exit_code(&error), 1);
+    }
+
+    #[test]
+    fn an_unreachable_daemon_exits_2() {
+        let error = ClientError::DaemonUnreachable;
+
         assert_eq!(
-            CliError::InternalError("boom".to_string()).wire_code(),
-            "internal_error"
+            error_line(true, &error),
+            r#"{"error":{"code":"daemon_unreachable","message":"daemon unreachable"}}"#
         );
+        assert_eq!(error_exit_code(&error), 2);
+    }
+
+    #[test]
+    fn local_failures_are_internal_errors() {
+        let error = ClientError::ConnectionClosed;
+
+        assert!(error_line(true, &error).contains(r#""code":"internal_error""#));
+        assert_eq!(error_exit_code(&error), 1);
+    }
+
+    #[test]
+    fn only_credential_required_asks_for_credentials() {
+        assert!(needs_credentials(&daemon_error(
+            ErrorCode::CredentialRequired,
+            "passphrase required"
+        )));
+        assert!(!needs_credentials(&daemon_error(
+            ErrorCode::InvalidParams,
+            "bad"
+        )));
+        assert!(!needs_credentials(&ClientError::Timeout));
     }
 
     #[test]
     fn levers_use_the_shared_helpers() {
         assert_eq!(view::lever_label("VPN office", true), "VPN office: On  ──●");
-    }
-
-    #[tokio::test]
-    async fn rejects_a_response_with_a_mismatched_id() {
-        let (client, server) = UnixStream::pair().expect("create Unix socket pair");
-        let request = Request::new("daemon.status", serde_json::Value::Null);
-
-        let server = tokio::spawn(async move {
-            let mut transport = IpcFramed::new(server);
-            let request_frame = transport
-                .read_frame()
-                .await
-                .expect("read request")
-                .expect("request frame");
-            let request: Request = serde_json::from_str(&request_frame).expect("parse request");
-            let response = Response::success(
-                "different-id".to_string(),
-                serde_json::json!({ "method": request.method }),
-            );
-            let frame = serde_json::to_string(&response).expect("serialize response");
-            transport.write_frame(&frame).await.expect("write response");
-        });
-
-        let error = exchange(client, &request, Duration::from_secs(5))
-            .await
-            .expect_err("mismatched response should fail");
-        assert!(matches!(
-            error,
-            CliError::ResponseIdMismatch { ref expected, ref actual }
-                if expected == &request.id && actual == "different-id"
-        ));
-        server.await.expect("join server");
-    }
-
-    #[tokio::test]
-    async fn rejects_an_empty_response() {
-        let (client, server) = UnixStream::pair().expect("create Unix socket pair");
-        let request = Request::new("daemon.status", serde_json::Value::Null);
-
-        let server = tokio::spawn(async move {
-            let mut transport = IpcFramed::new(server);
-            transport
-                .read_frame()
-                .await
-                .expect("read request")
-                .expect("request frame");
-        });
-
-        let error = exchange(client, &request, Duration::from_secs(5))
-            .await
-            .expect_err("empty response should fail");
-        assert!(matches!(error, CliError::ConnectionClosed));
-        server.await.expect("join server");
     }
 }
