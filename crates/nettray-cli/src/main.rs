@@ -63,6 +63,10 @@ enum VpnAction {
     Up {
         #[arg(value_name = "PROFILE")]
         profile: String,
+        /// The profile's kind; needed only when a WireGuard and an OpenVPN
+        /// profile share the name
+        #[arg(long, value_enum)]
+        kind: Option<VpnKindArg>,
         /// Read one username line, then one password (no echo) from stdin
         #[arg(long)]
         auth_stdin: bool,
@@ -71,9 +75,37 @@ enum VpnAction {
     Down {
         #[arg(value_name = "PROFILE")]
         profile: String,
+        /// The profile's kind; needed only when a WireGuard and an OpenVPN
+        /// profile share the name
+        #[arg(long, value_enum)]
+        kind: Option<VpnKindArg>,
     },
     /// Get VPN profile status
     Status,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum VpnKindArg {
+    Wireguard,
+    Openvpn,
+}
+
+impl From<VpnKindArg> for nettray_core::types::VpnKind {
+    fn from(kind: VpnKindArg) -> Self {
+        match kind {
+            VpnKindArg::Wireguard => nettray_core::types::VpnKind::WireGuard,
+            VpnKindArg::Openvpn => nettray_core::types::VpnKind::OpenVPN,
+        }
+    }
+}
+
+/// `vpn.up` / `vpn.down` parameters: the profile, plus its kind if given.
+fn vpn_params(profile: &str, kind: Option<VpnKindArg>) -> serde_json::Value {
+    let mut params = serde_json::json!({ "profile": profile });
+    if let Some(kind) = kind {
+        params["kind"] = serde_json::json!(nettray_core::types::VpnKind::from(kind));
+    }
+    params
 }
 
 #[derive(Subcommand)]
@@ -414,11 +446,12 @@ async fn main() -> ExitCode {
             }
             VpnAction::Up {
                 profile,
+                kind,
                 auth_stdin,
-            } => vpn_up(&profile, auth_stdin, json).await,
-            VpnAction::Down { profile } => {
+            } => vpn_up(&profile, kind, auth_stdin, json).await,
+            VpnAction::Down { profile, kind } => {
                 request_fmt(
-                    Request::new("vpn.down", serde_json::json!({ "profile": profile })),
+                    Request::new("vpn.down", vpn_params(&profile, kind)),
                     Duration::from_secs(30),
                     json,
                     render_vpns,
@@ -433,8 +466,8 @@ async fn main() -> ExitCode {
 
 /// Brings a VPN profile up, prompting for credentials when the daemon
 /// reports the profile requires authentication.
-async fn vpn_up(profile: &str, auth_stdin: bool, json: bool) -> u8 {
-    let mut params = serde_json::json!({ "profile": profile });
+async fn vpn_up(profile: &str, kind: Option<VpnKindArg>, auth_stdin: bool, json: bool) -> u8 {
+    let mut params = vpn_params(profile, kind);
     if auth_stdin {
         match read_vpn_credentials() {
             Ok((username, password)) => {
@@ -455,14 +488,10 @@ async fn vpn_up(profile: &str, auth_stdin: bool, json: bool) -> u8 {
             // Auth profile: prompt and retry with credentials.
             match read_vpn_credentials() {
                 Ok((username, password)) => {
-                    let request = Request::new(
-                        "vpn.up",
-                        serde_json::json!({
-                            "profile": profile,
-                            "username": username,
-                            "password": password,
-                        }),
-                    );
+                    let mut params = vpn_params(profile, kind);
+                    params["username"] = serde_json::json!(username);
+                    params["password"] = serde_json::json!(password);
+                    let request = Request::new("vpn.up", params);
                     match send_request_with_timeout(request, Duration::from_secs(35)).await {
                         Ok(response) => finish(response, json, render_vpns),
                         Err(error) => print_cli_error(json, &error),
@@ -655,11 +684,7 @@ fn render_state(result: &serde_json::Value) -> String {
         lines.push("VPN: no profiles".to_string());
     } else {
         for vpn in &state.vpns {
-            let (profile, up) = match vpn {
-                nettray_core::types::VpnState::Up { profile, .. } => (profile, true),
-                nettray_core::types::VpnState::Down { profile } => (profile, false),
-            };
-            lines.push(format!("VPN {profile}: {}", if up { "up" } else { "down" }));
+            lines.push(vpn_line(&state.vpns, vpn));
         }
     }
 
@@ -760,16 +785,15 @@ fn render_vpns(result: &serde_json::Value) -> String {
         return "No VPN profiles".to_string();
     }
     vpns.iter()
-        .map(|vpn| match vpn {
-            nettray_core::types::VpnState::Up { profile, .. } => {
-                format!("VPN {profile}: up")
-            }
-            nettray_core::types::VpnState::Down { profile } => {
-                format!("VPN {profile}: down")
-            }
-        })
+        .map(|vpn| vpn_line(&vpns, vpn))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// `VPN <name>: up|down`, with the kind in the name when it is shared.
+fn vpn_line(vpns: &[nettray_core::types::VpnState], vpn: &nettray_core::types::VpnState) -> String {
+    let state = if vpn.is_up() { "up" } else { "down" };
+    format!("VPN {}: {state}", nettray_core::view::vpn_name(vpns, vpn))
 }
 
 fn render_airplane(result: &serde_json::Value) -> String {
@@ -919,6 +943,7 @@ mod tests {
         let vpns = vec![
             nettray_core::types::VpnState::Down {
                 profile: "corp".to_string(),
+                kind: nettray_core::types::VpnKind::OpenVPN,
             },
             nettray_core::types::VpnState::Up {
                 profile: "office".to_string(),
@@ -927,6 +952,37 @@ mod tests {
         ];
         let result = serde_json::to_value(&vpns).expect("serialize vpns");
         assert_eq!(render_vpns(&result), "VPN corp: down\nVPN office: up");
+    }
+
+    #[test]
+    fn a_shared_vpn_name_renders_with_its_kind() {
+        let vpns = vec![
+            nettray_core::types::VpnState::Up {
+                profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            },
+            nettray_core::types::VpnState::Down {
+                profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::OpenVPN,
+            },
+        ];
+        let result = serde_json::to_value(&vpns).expect("serialize vpns");
+        assert_eq!(
+            render_vpns(&result),
+            "VPN office (WireGuard): up\nVPN office (OpenVPN): down"
+        );
+    }
+
+    #[test]
+    fn vpn_params_carry_the_kind_only_when_given() {
+        assert_eq!(
+            vpn_params("office", None),
+            serde_json::json!({"profile": "office"})
+        );
+        assert_eq!(
+            vpn_params("office", Some(VpnKindArg::Openvpn)),
+            serde_json::json!({"profile": "office", "kind": "OpenVPN"})
+        );
     }
 
     #[test]
