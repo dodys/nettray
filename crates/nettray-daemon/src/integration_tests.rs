@@ -17,7 +17,7 @@ use nettray_core::types::{
 use tokio::sync::{mpsc, watch};
 
 use crate::actions::airplane::AirplaneControl;
-use crate::backends::vpn::{VpnBackend, VpnCredentials};
+use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::WifiBackend;
 use crate::backends::wired::WiredControl;
 use crate::prefer_wired::PreferWired;
@@ -255,6 +255,10 @@ impl FakeVpn {
 
 #[async_trait]
 impl VpnBackend for FakeVpn {
+    fn kind(&self) -> nettray_core::types::VpnKind {
+        nettray_core::types::VpnKind::WireGuard
+    }
+
     async fn profiles(&self) -> io::Result<Vec<String>> {
         Ok(vec!["office".to_string()])
     }
@@ -269,6 +273,7 @@ impl VpnBackend for FakeVpn {
         } else {
             nettray_core::types::VpnState::Down {
                 profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
             }
         }])
     }
@@ -435,7 +440,7 @@ async fn harness(networks: Vec<WifiNetwork>, prefer_wired: bool) -> Harness {
     let daemon = DaemonState::with_backends(
         Box::new(fake_wifi.clone()),
         Box::new(fake_wired.clone()),
-        Box::new(fake_vpn.clone()),
+        VpnRegistry::new(vec![Box::new(fake_vpn.clone())]),
         Box::new(fake_airplane),
         PreferWired::with_debounce(prefer_wired, Duration::from_millis(20)),
     );
@@ -719,7 +724,7 @@ async fn vpn_state_flows_through_the_monitor() {
     .await;
     assert!(matches!(
         snapshot.state.vpns.as_slice(),
-        [nettray_core::types::VpnState::Down { profile }]
+        [nettray_core::types::VpnState::Down { profile, .. }]
             if profile == "office"
     ));
 
@@ -849,4 +854,29 @@ async fn bursts_of_backend_events_are_coalesced() {
 
     let reads = harness.wifi.status_reads.load(Ordering::SeqCst) - before;
     assert_eq!(reads, 1, "ten signals in one burst must refresh once");
+}
+
+/// `vpn.up` accepts the profile's kind, and rejects a kind it does not know.
+#[tokio::test]
+async fn vpn_requests_take_an_optional_kind() {
+    let harness = harness(Vec::new(), false).await;
+
+    let response = request(
+        &harness,
+        "vpn.up",
+        serde_json::json!({"profile": "office", "kind": "WireGuard"}),
+    )
+    .await;
+    assert!(response.error.is_none(), "the profile's own kind routes");
+
+    let response = request(
+        &harness,
+        "vpn.down",
+        serde_json::json!({"profile": "office", "kind": "IPsec"}),
+    )
+    .await;
+    assert_eq!(
+        response.error.expect("unknown kind").code,
+        ErrorCode::InvalidParams
+    );
 }

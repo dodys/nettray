@@ -9,7 +9,7 @@ use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateHub;
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, VpnState, WifiState, WifiStatus, WiredState,
+    AirplaneModeState, NettrayState, VpnKind, VpnState, WifiState, WifiStatus, WiredState,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -18,7 +18,7 @@ use nettray_core::state::StateSnapshot;
 
 use crate::actions::airplane::{AirplaneControl, AirplaneMode};
 use crate::backends::openvpn::OpenvpnBackend;
-use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
+use crate::backends::vpn::{VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
 use crate::backends::wired::{WiredBackend, WiredControl};
 use crate::backends::wireguard::WireguardBackend;
@@ -46,7 +46,7 @@ pub(crate) struct DaemonState {
     airplane: Box<dyn AirplaneControl>,
     wifi: Box<dyn WifiBackend>,
     wired: Box<dyn WiredControl>,
-    vpn: Box<dyn VpnBackend>,
+    vpn: VpnRegistry,
     airplane_ops: Mutex<()>,
     wifi_ops: Mutex<()>,
     wired_ops: Mutex<()>,
@@ -83,7 +83,7 @@ impl DaemonState {
         Ok(Self::from_parts(
             Box::new(wifi),
             Box::new(wired),
-            Box::new(vpn),
+            vpn,
             Box::new(airplane),
             PreferWired::new(config.prefer_wired.enabled),
         ))
@@ -95,7 +95,7 @@ impl DaemonState {
     pub(crate) fn with_backends(
         wifi: Box<dyn WifiBackend>,
         wired: Box<dyn WiredControl>,
-        vpn: Box<dyn VpnBackend>,
+        vpn: VpnRegistry,
         airplane: Box<dyn AirplaneControl>,
         prefer_wired: PreferWired,
     ) -> Self {
@@ -105,7 +105,7 @@ impl DaemonState {
     fn from_parts(
         wifi: Box<dyn WifiBackend>,
         wired: Box<dyn WiredControl>,
-        vpn: Box<dyn VpnBackend>,
+        vpn: VpnRegistry,
         airplane: Box<dyn AirplaneControl>,
         prefer_wired: PreferWired,
     ) -> Self {
@@ -400,7 +400,20 @@ impl DaemonState {
                     );
                 };
                 let action = if up { "vpn.up" } else { "vpn.down" };
-                log::info!("{action} called with profile={}", profile);
+                let kind = match req.params.get("kind") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => match serde_json::from_value::<VpnKind>(value.clone()) {
+                        Ok(kind) => Some(kind),
+                        Err(_) => {
+                            return Response::error(
+                                req.id,
+                                ErrorCode::InvalidParams,
+                                "kind must be \"WireGuard\" or \"OpenVPN\"".to_string(),
+                            );
+                        }
+                    },
+                };
+                log::info!("{action} called with profile={profile}, kind={kind:?}");
                 let credentials = match (
                     req.params.get("username").and_then(|value| value.as_str()),
                     req.params.get("password").and_then(|value| value.as_str()),
@@ -413,9 +426,9 @@ impl DaemonState {
                 };
                 let _ops = self.vpn_ops.lock().await;
                 let result = if up {
-                    self.vpn.up(profile, credentials.as_ref()).await
+                    self.vpn.up(profile, kind, credentials.as_ref()).await
                 } else {
-                    self.vpn.down(profile).await
+                    self.vpn.down(profile, kind).await
                 };
                 if let Err(error) = result {
                     log::error!("{action} failed: {}", error);

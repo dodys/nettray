@@ -195,6 +195,7 @@ fn status_blocking(config_dir: &str) -> io::Result<Vec<VpnState>> {
         } else {
             VpnState::Down {
                 profile: profile.clone(),
+                kind: VpnKind::WireGuard,
             }
         });
     }
@@ -233,6 +234,10 @@ async fn blocking<T: Send + 'static>(
 
 #[async_trait]
 impl VpnBackend for WireguardBackend {
+    fn kind(&self) -> VpnKind {
+        VpnKind::WireGuard
+    }
+
     async fn profiles(&self) -> io::Result<Vec<String>> {
         match std::fs::read_dir(&self.config_dir) {
             Ok(entries) => collect_profile_names(entries),
@@ -268,6 +273,7 @@ impl VpnBackend for WireguardBackend {
         blocking(move || bring_down_blocking(&config_dir, &profile)).await?;
         Ok(VpnState::Down {
             profile: profile_name,
+            kind: VpnKind::WireGuard,
         })
     }
 

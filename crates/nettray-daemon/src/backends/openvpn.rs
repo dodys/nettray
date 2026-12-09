@@ -193,6 +193,7 @@ impl OpenvpnBackend {
         } else {
             VpnState::Down {
                 profile: profile.to_string(),
+                kind: VpnKind::OpenVPN,
             }
         }
     }
@@ -200,6 +201,10 @@ impl OpenvpnBackend {
 
 #[async_trait]
 impl VpnBackend for OpenvpnBackend {
+    fn kind(&self) -> VpnKind {
+        VpnKind::OpenVPN
+    }
+
     async fn profiles(&self) -> io::Result<Vec<String>> {
         match std::fs::read_dir(&self.config_dir) {
             Ok(entries) => {
@@ -387,6 +392,7 @@ impl VpnBackend for OpenvpnBackend {
             // Not running: idempotent.
             return Ok(VpnState::Down {
                 profile: profile.to_string(),
+                kind: VpnKind::OpenVPN,
             });
         };
 
@@ -396,6 +402,7 @@ impl VpnBackend for OpenvpnBackend {
             if self.instances.lock().await.get(profile).is_none() {
                 return Ok(VpnState::Down {
                     profile: profile.to_string(),
+                    kind: VpnKind::OpenVPN,
                 });
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -406,6 +413,7 @@ impl VpnBackend for OpenvpnBackend {
         self.instances.lock().await.remove(profile);
         Ok(VpnState::Down {
             profile: profile.to_string(),
+            kind: VpnKind::OpenVPN,
         })
     }
 
