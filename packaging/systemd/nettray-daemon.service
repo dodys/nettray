@@ -2,8 +2,7 @@
 [Unit]
 Description=nettray network daemon
 Documentation=https://github.com/dodys/nettray
-After=network-online.target iwd.service systemd-networkd.service
-Wants=network-online.target
+After=iwd.service systemd-networkd.service
 
 [Service]
 Type=notify
