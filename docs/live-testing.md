@@ -171,6 +171,8 @@ The daemon writes openvpn's output to `/run/nettray/openvpn/<name>.log`.
 8. Restart the daemon with a tunnel up: the running openvpn process is
    adopted and the lever shows `On ──●`. If a process ignores SIGTERM, the
    log names its pid so it can be killed by hand.
+9. A password containing `"` or `\` authenticates. A password containing a
+   line break is rejected with `invalid_params` before openvpn starts.
 
 ## AUR package
 
