@@ -128,7 +128,7 @@ enum AirplaneAction {
     On,
     /// Turn airplane mode off
     Off,
-    /// Toggle aiplane mode
+    /// Toggle airplane mode
     Toggle,
     /// Get airplane mode status
     Status,
