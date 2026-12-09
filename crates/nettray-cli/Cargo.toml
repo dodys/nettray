@@ -12,3 +12,7 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 rpassword = { workspace = true }
 thiserror = { workspace = true }
+
+[[bin]]
+name = "nettray"
+path = "src/main.rs"
