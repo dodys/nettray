@@ -494,7 +494,7 @@ impl DaemonState {
             _ => Response::error(
                 req.id,
                 ErrorCode::MethodNotFound,
-                format!("Uknown method: {}", req.method),
+                format!("Unknown method: {}", req.method),
             ),
         }
     }
