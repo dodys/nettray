@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use nettray_core::framing::IpcFramed;
 use nettray_core::ipc::{
     DEFAULT_SOCKET_PATH, ErrorCode, ErrorResponse, IPC_VERSION, Request, Response,
@@ -11,12 +11,20 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
 
+mod launch;
+
 #[derive(Parser)]
 #[command(name = "nettray")]
-#[command(about = "CLI client for nettray daemon")]
+#[command(about = "Control the nettray daemon, or start it or the tray")]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+    /// Run the daemon (normally started by systemd)
+    #[arg(long, exclusive = true)]
+    daemon: bool,
+    /// Run the system tray
+    #[arg(long, exclusive = true)]
+    tray: bool,
     /// Print raw daemon payloads as single-line JSON; errors become JSON
     /// objects on stderr. Default output is human-readable.
     #[arg(long, global = true)]
@@ -232,10 +240,45 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// unreachable).
 const EXIT_BAD_ARGS: u8 = 3;
 
+/// What the command line asks for.
+enum Mode {
+    Daemon,
+    Tray,
+    Command { command: Commands, json: bool },
+}
+
+/// Turns parsed arguments into a mode. `--daemon`/`--tray` with a
+/// subcommand, or neither of them nor a subcommand, is rejected like any
+/// bad argument.
+fn mode(cli: Cli) -> Result<Mode, clap::Error> {
+    if (cli.daemon || cli.tray) && cli.command.is_some() {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--daemon and --tray cannot be used with a subcommand",
+        ));
+    }
+    if cli.daemon {
+        return Ok(Mode::Daemon);
+    }
+    if cli.tray {
+        return Ok(Mode::Tray);
+    }
+    match cli.command {
+        Some(command) => Ok(Mode::Command {
+            command,
+            json: cli.json,
+        }),
+        None => Err(Cli::command().error(
+            clap::error::ErrorKind::MissingSubcommand,
+            "a subcommand, --daemon or --tray is required",
+        )),
+    }
+}
+
 /// Parses the command line; `--help` and `--version` print and exit 0,
 /// rejected arguments print and exit `EXIT_BAD_ARGS`.
-fn parse_args() -> Result<Cli, ExitCode> {
-    Cli::try_parse().map_err(|error| {
+fn parse_args() -> Result<Mode, ExitCode> {
+    Cli::try_parse().and_then(mode).map_err(|error| {
         let _ = error.print();
         if error.use_stderr() {
             ExitCode::from(EXIT_BAD_ARGS)
@@ -243,6 +286,12 @@ fn parse_args() -> Result<Cli, ExitCode> {
             ExitCode::SUCCESS
         }
     })
+}
+
+/// Replaces this process with `binary`; returns only when that fails.
+fn run(binary: &str) -> ExitCode {
+    eprintln!("Error: {}", launch::exec(binary));
+    ExitCode::FAILURE
 }
 
 async fn send_request_with_timeout(
@@ -304,13 +353,14 @@ where
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = match parse_args() {
-        Ok(cli) => cli,
+    let (command, json) = match parse_args() {
+        Ok(Mode::Daemon) => return run("nettray-daemon"),
+        Ok(Mode::Tray) => return run("nettray-tray"),
+        Ok(Mode::Command { command, json }) => (command, json),
         Err(code) => return code,
     };
-    let json = cli.json;
 
-    let result = match cli.command {
+    let result = match command {
         Commands::Daemon { action } => match action {
             DaemonAction::Status => {
                 request_fmt(
@@ -841,6 +891,43 @@ fn fallback_json(result: &serde_json::Value) -> String {
 mod tests {
     use super::*;
     use nettray_core::view;
+
+    fn parse(args: &[&str]) -> Result<Mode, clap::Error> {
+        Cli::try_parse_from(std::iter::once("nettray").chain(args.iter().copied())).and_then(mode)
+    }
+
+    #[test]
+    fn daemon_and_tray_flags_select_their_mode() {
+        assert!(matches!(parse(&["--daemon"]), Ok(Mode::Daemon)));
+        assert!(matches!(parse(&["--tray"]), Ok(Mode::Tray)));
+        assert!(matches!(
+            parse(&["--json", "state"]),
+            Ok(Mode::Command {
+                command: Commands::State,
+                json: true
+            })
+        ));
+    }
+
+    #[test]
+    fn daemon_and_tray_flags_take_nothing_else() {
+        for args in [
+            &["--daemon", "--tray"][..],
+            &["--daemon", "--json"],
+            &["--tray", "state"],
+            &["--daemon", "daemon", "status"],
+            &["state", "--daemon"],
+            &["--tray", "--verbose"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_command_line_without_a_subcommand_or_flag_is_rejected() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--json"]).is_err());
+    }
 
     #[test]
     fn daemon_status_renders_a_human_line() {
