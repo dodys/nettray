@@ -20,6 +20,10 @@ source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 options=(!lto)
 
+# Where the daemon and tray live; nettray --daemon/--tray and the systemd
+# unit both point here.
+_libexecdir="/usr/lib/$pkgname"
+
 prepare() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
@@ -30,6 +34,7 @@ build() {
   cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
+  export NETTRAY_LIBEXEC_DIR="$_libexecdir"
   cargo build --frozen --release --workspace
 }
 
@@ -42,12 +47,12 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
 
-  install -Dm755 target/release/nettray-daemon "$pkgdir/usr/bin/nettray-daemon"
-  install -Dm755 target/release/nettray-tray "$pkgdir/usr/bin/nettray-tray"
-  install -Dm755 target/release/nettray-cli "$pkgdir/usr/bin/nettray-cli"
+  install -Dm755 target/release/nettray "$pkgdir/usr/bin/nettray"
+  install -Dm755 target/release/nettray-daemon "$pkgdir$_libexecdir/nettray-daemon"
+  install -Dm755 target/release/nettray-tray "$pkgdir$_libexecdir/nettray-tray"
 
-  install -Dm644 packaging/systemd/nettray-daemon.service \
-    "$pkgdir/usr/lib/systemd/system/nettray-daemon.service"
+  sed "s|@LIBEXEC_DIR@|$_libexecdir|" packaging/systemd/nettray-daemon.service |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nettray-daemon.service"
 
   # Default configuration (all values commented out; the daemon falls back
   # to the same defaults when the file is missing).

@@ -4,9 +4,9 @@ post_install() {
   cat <<EOF
 
 nettray installed:
-  - daemon:  nettray-daemon  (enable with: systemctl enable --now nettray-daemon.service)
-  - tray:    nettray-tray    (run it inside your desktop session)
-  - cli:     nettray-cli
+  - daemon:  enable with: systemctl enable --now nettray-daemon.service
+  - tray:    nettray --tray  (run it inside your desktop session)
+  - cli:     nettray
 
 The daemon listens on /run/nettray/nettray.sock (0660, root:wheel). Socket
 permissions are the only authentication boundary, so add your desktop user
