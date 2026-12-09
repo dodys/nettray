@@ -116,6 +116,19 @@ pub fn lever_label(name: &str, on: bool) -> String {
     }
 }
 
+/// Display name for a VPN profile: its name, plus its kind when another
+/// profile in `vpns` has the same name (`office (WireGuard)`).
+pub fn vpn_name(vpns: &[VpnState], vpn: &VpnState) -> String {
+    let shared = vpns
+        .iter()
+        .any(|other| other.profile() == vpn.profile() && other.kind() != vpn.kind());
+    if shared {
+        format!("{} ({})", vpn.profile(), vpn.kind().label())
+    } else {
+        vpn.profile().to_string()
+    }
+}
+
 /// Menu/scan label for a network: optional connected check, bars, then SSID.
 pub fn network_label(network: &WifiNetwork) -> String {
     let marker = if network.connected { "✓ " } else { "" };

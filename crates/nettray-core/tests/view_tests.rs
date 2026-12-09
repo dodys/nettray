@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, PortalState, WifiNetwork, WifiSecurity, WifiState,
-    WiredInterface, WiredState,
+    AirplaneModeState, NettrayState, PortalState, VpnKind, VpnState, WifiNetwork, WifiSecurity,
+    WifiState, WiredInterface, WiredState,
 };
 use nettray_core::view::{
     Glyph, glyph, icon_name, lever_label, network_label, overlay_glyph, overlay_icon_name,
-    security_label, signal_bars, sorted_networks, wifi_status_label, wired_online,
+    security_label, signal_bars, sorted_networks, vpn_name, wifi_status_label, wired_online,
 };
 
 fn network(ssid: &str, signal: u8, connected: bool) -> WifiNetwork {
@@ -180,4 +180,20 @@ fn networks_sort_strongest_signal_first() {
 fn security_labels_are_lowercase() {
     assert_eq!(security_label(&WifiSecurity::Open), "open");
     assert_eq!(security_label(&WifiSecurity::Wpa8021x), "8021x");
+}
+
+#[test]
+fn vpn_names_show_the_kind_only_when_a_name_is_shared() {
+    let down = |profile: &str, kind| VpnState::Down {
+        profile: profile.to_string(),
+        kind,
+    };
+    let vpns = [
+        down("office", VpnKind::WireGuard),
+        down("office", VpnKind::OpenVPN),
+        down("home", VpnKind::WireGuard),
+    ];
+    assert_eq!(vpn_name(&vpns, &vpns[0]), "office (WireGuard)");
+    assert_eq!(vpn_name(&vpns, &vpns[1]), "office (OpenVPN)");
+    assert_eq!(vpn_name(&vpns, &vpns[2]), "home");
 }

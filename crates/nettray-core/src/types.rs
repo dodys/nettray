@@ -62,16 +62,46 @@ pub struct WiredState {
     pub interfaces: Vec<WiredInterface>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VpnKind {
     WireGuard,
     OpenVPN,
 }
 
+impl VpnKind {
+    /// Human-readable name, as serialized on the wire.
+    pub fn label(self) -> &'static str {
+        match self {
+            VpnKind::WireGuard => "WireGuard",
+            VpnKind::OpenVPN => "OpenVPN",
+        }
+    }
+}
+
+/// One VPN profile's state. A profile is identified by its kind *and* its
+/// name: a WireGuard and an OpenVPN profile may share a name.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum VpnState {
-    Down { profile: String },
+    Down { profile: String, kind: VpnKind },
     Up { profile: String, kind: VpnKind },
+}
+
+impl VpnState {
+    pub fn profile(&self) -> &str {
+        match self {
+            VpnState::Down { profile, .. } | VpnState::Up { profile, .. } => profile,
+        }
+    }
+
+    pub fn kind(&self) -> VpnKind {
+        match self {
+            VpnState::Down { kind, .. } | VpnState::Up { kind, .. } => *kind,
+        }
+    }
+
+    pub fn is_up(&self) -> bool {
+        matches!(self, VpnState::Up { .. })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
