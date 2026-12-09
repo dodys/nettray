@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=nettray
+Comment=Network status tray (Wi-Fi, wired, VPN, airplane mode)
+Exec=nettray --tray
+Terminal=false
+NoDisplay=true

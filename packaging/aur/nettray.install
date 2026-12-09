@@ -5,7 +5,8 @@ post_install() {
 
 nettray installed:
   - daemon:  enable with: systemctl enable --now nettray-daemon.service
-  - tray:    nettray --tray  (run it inside your desktop session)
+  - tray:    nettray --tray  (started with your desktop session through
+             /etc/xdg/autostart/nettray-tray.desktop)
   - cli:     nettray
 
 The daemon listens on /run/nettray/nettray.sock (0660, root:wheel). Socket

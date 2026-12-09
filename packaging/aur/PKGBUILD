@@ -54,6 +54,9 @@ package() {
   sed "s|@LIBEXEC_DIR@|$_libexecdir|" packaging/systemd/nettray-daemon.service |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nettray-daemon.service"
 
+  install -Dm644 packaging/xdg/nettray-tray.desktop \
+    "$pkgdir/etc/xdg/autostart/nettray-tray.desktop"
+
   # Default configuration (all values commented out; the daemon falls back
   # to the same defaults when the file is missing).
   install -dm750 "$pkgdir/etc/nettray"
