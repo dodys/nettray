@@ -48,11 +48,40 @@ fn parse_management_line(line: &str) -> ManagementEvent {
 }
 
 fn username_command(label: &str, username: &str) -> String {
-    format!("username \"{label}\" \"{username}\"")
+    format!("username {} {}", quote(label), quote(username))
 }
 
 fn password_command(label: &str, password: &str) -> String {
-    format!("password \"{label}\" \"{password}\"")
+    format!("password {} {}", quote(label), quote(password))
+}
+
+/// Quotes a management-interface argument: inside double quotes openvpn
+/// reads `\"` and `\\` as literal characters. Line breaks cannot be quoted
+/// at all; `validate_credentials` rejects them before anything is sent.
+fn quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        if matches!(character, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(character);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Rejects credentials that cannot travel over the management socket: a
+/// line break would end the command early and start another one.
+fn validate_credentials(credentials: &VpnCredentials) -> io::Result<()> {
+    let invalid = |value: &str| value.contains(['\n', '\r', '\0']);
+    if invalid(&credentials.username) || invalid(&credentials.password) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "credentials must not contain line breaks or NUL characters",
+        ));
+    }
+    Ok(())
 }
 
 /// Recognizes a state-response line from the `state` command: the format is
@@ -221,6 +250,9 @@ impl VpnBackend for OpenvpnBackend {
                 format!("unknown OpenVPN profile: {profile}"),
             ));
         };
+        if let Some(credentials) = credentials {
+            validate_credentials(credentials)?;
+        }
 
         let mut instances = self.instances.lock().await;
         if let Some(existing) = instances.get(profile) {
@@ -768,5 +800,30 @@ mod tests {
             password_command("Auth", "secret"),
             "password \"Auth\" \"secret\""
         );
+    }
+
+    #[test]
+    fn quotes_and_backslashes_in_credentials_are_escaped() {
+        assert_eq!(
+            password_command("Auth", r#"pa"ss\word"#),
+            r#"password "Auth" "pa\"ss\\word""#
+        );
+    }
+
+    #[test]
+    fn credentials_with_line_breaks_are_rejected() {
+        for password in ["one\nsignal SIGTERM", "cr\r", "nul\0"] {
+            let credentials = VpnCredentials {
+                username: "user".to_string(),
+                password: password.to_string(),
+            };
+            let error = validate_credentials(&credentials).expect_err("must be rejected");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let plain = VpnCredentials {
+            username: "user".to_string(),
+            password: r#"any "printable" \ text"#.to_string(),
+        };
+        assert!(validate_credentials(&plain).is_ok());
     }
 }
