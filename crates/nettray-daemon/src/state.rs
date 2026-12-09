@@ -467,11 +467,13 @@ impl DaemonState {
                         "interface parameter is required".to_string(),
                     );
                 };
-                let enabled = req
-                    .params
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                let Some(enabled) = req.params.get("enabled").and_then(|v| v.as_bool()) else {
+                    return Response::error(
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        "enabled parameter is required (boolean)".to_string(),
+                    );
+                };
                 log::info!(
                     "wired.toggle called with interface={}, enabled={}",
                     interface,
