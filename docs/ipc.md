@@ -134,7 +134,7 @@ and publish it; the response carries the refreshed status:
 | `wifi.autoconnect`| —                                                     | `WifiStatus`            | Powers the radio on if needed, scans, joins the strongest known network; idempotent while connected; `no known networks in range` error otherwise |
 | `wifi.power`      | `{ "enabled": true \| false }`                        | `WifiStatus`            | iwd radio power; idempotent; off reports `powered: false`, empty networks |
 | `wired.status`    | —                                                     | `WiredState`            | Tracked physical interfaces only |
-| `wired.toggle`    | `{ "interface": "eth0", "enabled": true \| false }`   | `{ "result": "ok" }`    | Missing `interface` → `invalid_params`; unknown/non-wired target → operation error; `enabled` defaults to `true` |
+| `wired.toggle`    | `{ "interface": "eth0", "enabled": true \| false }`   | `{ "result": "ok" }`    | Missing `interface`, or missing or non-boolean `enabled` → `invalid_params`; unknown/non-wired target → operation error |
 | `vpn.status`      | —                                                     | `Vec<VpnState>`         | All profiles across backends, sorted by profile name |
 | `vpn.up`          | `{ "profile": "…", "username": "…", "password": "…" }` (credentials optional, OpenVPN only) | `Vec<VpnState>` | WireGuard: wg-quick profile via netlink. OpenVPN: spawns the process; credentials answer the management auth handshake and are never persisted |
 | `vpn.down`        | `{ "profile": "…" }`                                  | `Vec<VpnState>`         | WireGuard: removes the interface. OpenVPN: `signal SIGTERM` via management, hard-kill after 5s |
