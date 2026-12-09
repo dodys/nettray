@@ -174,6 +174,16 @@ The daemon writes openvpn's output to `/run/nettray/openvpn/<name>.log`.
 9. A password containing `"` or `\` authenticates. A password containing a
    line break is rejected with `invalid_params` before openvpn starts.
 
+## VPN profiles sharing a name
+
+Prerequisite: a WireGuard and an OpenVPN profile with the same name.
+
+1. `vpn status` lists both, as `VPN <name> (WireGuard)` and
+   `VPN <name> (OpenVPN)`, and the tray shows one lever for each.
+2. `vpn up <name>` without `--kind` fails and says the name exists as both
+   kinds; `vpn up <name> --kind openvpn` brings up the OpenVPN one only.
+3. Each tray lever brings up and down only its own profile.
+
 ## AUR package
 
 Build the package from a local tarball (the GitHub-URL source needs a

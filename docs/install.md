@@ -133,6 +133,9 @@ config_dir = "/etc/openvpn/client"
   username (echoed) and password (hidden) and answers the daemon's
   management-socket handshake. Credentials live in daemon memory for that
   attempt only.
+- **Same name for both kinds:** a WireGuard and an OpenVPN profile may share
+  a name. Both are listed, labelled with their kind, and the CLI needs
+  `--kind wireguard` or `--kind openvpn` to tell them apart.
 
 ## Upgrades
 

@@ -135,9 +135,9 @@ and publish it; the response carries the refreshed status:
 | `wifi.power`      | `{ "enabled": true \| false }`                        | `WifiStatus`            | iwd radio power; idempotent; off reports `powered: false`, empty networks |
 | `wired.status`    | —                                                     | `WiredState`            | Tracked physical interfaces only |
 | `wired.toggle`    | `{ "interface": "eth0", "enabled": true \| false }`   | `{ "result": "ok" }`    | Missing `interface`, or missing or non-boolean `enabled` → `invalid_params`; unknown/non-wired target → operation error |
-| `vpn.status`      | —                                                     | `Vec<VpnState>`         | All profiles across backends, sorted by profile name |
-| `vpn.up`          | `{ "profile": "…", "username": "…", "password": "…" }` (credentials optional, OpenVPN only) | `Vec<VpnState>` | WireGuard: wg-quick profile via netlink. OpenVPN: spawns the process; credentials answer the management auth handshake and are never persisted |
-| `vpn.down`        | `{ "profile": "…" }`                                  | `Vec<VpnState>`         | WireGuard: removes the interface. OpenVPN: `signal SIGTERM` via management, hard-kill after 5s |
+| `vpn.status`      | —                                                     | `Vec<VpnState>`         | All profiles across backends, sorted by profile name, then kind. A WireGuard and an OpenVPN profile may share a name; both are listed |
+| `vpn.up`          | `{ "profile": "…", "kind": "WireGuard" \| "OpenVPN", "username": "…", "password": "…" }` (`kind` optional; credentials optional, OpenVPN only) | `Vec<VpnState>` | A name shared by both kinds without `kind` → `invalid_params`; an unknown `kind` → `invalid_params`. WireGuard: wg-quick profile via netlink. OpenVPN: spawns the process; credentials answer the management auth handshake and are never persisted |
+| `vpn.down`        | `{ "profile": "…", "kind": "WireGuard" \| "OpenVPN" }` (`kind` optional) | `Vec<VpnState>` | `kind` rules as for `vpn.up`. WireGuard: removes the interface. OpenVPN: `signal SIGTERM` via management, hard-kill after 5s |
 | `airplane.on`     | —                                                     | `{ "result": "ok" }`    | Soft-blocks every WLAN device; per-device snapshot persisted |
 | `airplane.off`    | —                                                     | `{ "result": "ok" }`    | Restores only devices from the persisted snapshot |
 | `airplane.toggle` | —                                                     | `{ "result": "ok" }`    | |
@@ -166,7 +166,7 @@ and publish it; the response carries the refreshed status:
       ]
     },
     "vpns": [ { "Up": { "profile": "office", "kind": "WireGuard" } },
-              { "Down": { "profile": "corp" } } ],
+              { "Down": { "profile": "corp", "kind": "OpenVPN" } } ],
     "airplane": "Off"
   }
 }
@@ -178,8 +178,9 @@ Enum serialization notes (serde externally tagged):
   `{ "Connected": { "ssid", "portal", "signal" } }`; `portal` is
   `"None"` or `{ "Captive": { "url": "…" } }` (captive is reserved).
 - `security`: `"Open"`, `"Wep"`, `"Psk"`, `"8021x"`.
-- `vpns`: `{ "Down": { "profile" } }` / `{ "Up": { "profile", "kind" } }`
-  with `kind` `"WireGuard"` or `"OpenVPN"`.
+- `vpns`: `{ "Down": { "profile", "kind" } }` / `{ "Up": { "profile", "kind" } }`
+  with `kind` `"WireGuard"` or `"OpenVPN"`. A profile is identified by
+  kind and name together.
 - `airplane`: `"Off"` / `{ "On": { "was_blocked_before": bool } }`.
 
 ## Versioning
