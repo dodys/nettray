@@ -204,10 +204,16 @@ sudo pacman -U nettray-0.1.0-1-x86_64.pkg.tar.zst
    `/usr/lib/nettray`, and the systemd unit, the autostart entry,
    `/etc/nettray/config.toml` and the license are installed. The install
    script prints its notes.
-2. The installed `nettray-daemon.service` starts and serves the socket;
-   its `ExecStart` is `/usr/lib/nettray/nettray-daemon`.
-3. `nettray --tray` from a terminal starts the installed tray, and logging
+2. Installing neither enables nor starts the daemon:
+   `systemctl status nettray-daemon` shows it inactive and disabled.
+3. Stop any development daemon from the setup above
+   (`sudo pkill nettray-daemon`), then
+   `sudo systemctl enable --now nettray-daemon.service`. The service is
+   active, its `ExecStart` is `/usr/lib/nettray/nettray-daemon`, and
+   `nettray daemon status` answers through the socket.
+4. `nettray --tray` from a terminal starts the installed tray, and logging
    in to a desktop session that runs XDG autostart entries starts it too.
-4. `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
+5. `sudo systemctl disable --now nettray-daemon.service` stops the daemon,
+   then `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
    removes it). `/var/lib/nettray/state.json` is created at runtime and is
    not owned by the package.
