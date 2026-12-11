@@ -5,8 +5,10 @@ post_install() {
 
 nettray installed:
   - daemon:  enable with: systemctl enable --now nettray-daemon.service
-  - tray:    nettray --tray  (started with your desktop session through
-             /etc/xdg/autostart/nettray-tray.desktop)
+  - tray:    nettray --tray  (desktops that run XDG autostart entries, such
+             as GNOME and KDE, start it at login; compositors that do
+             not, such as Hyprland without uwsm, need it in their own
+             startup, e.g. "exec-once = nettray --tray")
   - cli:     nettray
 
 The daemon listens on /run/nettray/nettray.sock (0660, root:wheel). Socket
