@@ -56,7 +56,9 @@ async fn main() -> ExitCode {
         daemon_connected: initial.is_some(),
         actions: actions_tx,
     };
-    let handle = match tray.spawn().await {
+    // At login the tray often starts before the bar that hosts it. Do not
+    // fail when the tray host is missing; wait for it instead.
+    let handle = match tray.assume_sni_available(true).spawn().await {
         Ok(handle) => handle,
         Err(error) => {
             log::error!("failed to start the system tray: {error}");

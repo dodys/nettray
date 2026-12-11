@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
-use ksni::{Category, Icon, Status, ToolTip, Tray};
+use ksni::{Category, Icon, OfflineReason, Status, ToolTip, Tray};
 use nettray_core::state::StateSnapshot;
 use nettray_core::types::{
     AirplaneModeState, NettrayState, VpnKind, VpnState, WifiNetwork, WifiState,
@@ -209,6 +209,18 @@ impl TrayState {
 impl Tray for TrayState {
     fn id(&self) -> String {
         "nettray".to_string()
+    }
+
+    fn watcher_online(&self) {
+        log::info!("registered with the system tray host");
+    }
+
+    /// Keeps running while no tray host is available: at login the bar
+    /// often starts after the tray, and a bar can restart. ksni registers
+    /// the tray as soon as a host appears.
+    fn watcher_offline(&self, reason: OfflineReason) -> bool {
+        log::warn!("no system tray host available yet ({reason:?}); waiting for one");
+        true
     }
 
     fn category(&self) -> Category {
