@@ -86,6 +86,11 @@ AppIndicator).
    offline, airplane mode and daemon unreachable.
 5. With a wired interface online, the icon stays wired whatever Wi-Fi does
    (power on, scan, connect).
+6. Start the tray before the bar: quit the bar, run
+   `RUST_LOG=info nettray --tray`, then start the bar again. The tray logs
+   `no system tray host available yet` and keeps running; once the bar is
+   up it logs `registered with the system tray host` and the icon appears.
+   The same happens when the bar is restarted while the tray runs.
 
 ## Daemon responsiveness
 
