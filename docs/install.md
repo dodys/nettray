@@ -94,8 +94,10 @@ lease stable across iwd's roaming. Do **not** also set iwd's
 
 The tray runs in your desktop session. The package's autostart entry
 (`/etc/xdg/autostart/nettray-tray.desktop`) starts it at login in desktops
-that run XDG autostart entries; elsewhere start it from your compositor's
-config (e.g. Hyprland's `exec-once`):
+that run XDG autostart entries, such as GNOME and KDE. Compositors that do
+not run them, such as Hyprland started without uwsm, sway or river, need
+the tray in their own startup config (e.g. Hyprland's
+`exec-once = nettray --tray`). To start it by hand:
 
 ```bash
 nettray --tray &

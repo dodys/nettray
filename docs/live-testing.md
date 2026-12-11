@@ -211,8 +211,11 @@ sudo pacman -U nettray-0.1.0-1-x86_64.pkg.tar.zst
    `sudo systemctl enable --now nettray-daemon.service`. The service is
    active, its `ExecStart` is `/usr/lib/nettray/nettray-daemon`, and
    `nettray daemon status` answers through the socket.
-4. `nettray --tray` from a terminal starts the installed tray, and logging
-   in to a desktop session that runs XDG autostart entries starts it too.
+4. `nettray --tray` from a terminal starts the installed tray. Logging in
+   to a desktop that runs XDG autostart entries (GNOME, KDE, Hyprland
+   through uwsm) starts it too; plain Hyprland does not, and needs
+   `exec-once = nettray --tray` instead. Either way, `pgrep -a nettray-tray`
+   lists exactly one tray.
 5. `sudo systemctl disable --now nettray-daemon.service` stops the daemon,
    then `pacman -R nettray` keeps the edited config as `.pacsave` (`-Rns`
    removes it). `/var/lib/nettray/state.json` is created at runtime and is
