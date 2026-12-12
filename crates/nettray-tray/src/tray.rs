@@ -267,12 +267,23 @@ impl Tray for TrayState {
             AirplaneModeState::On { .. } => "on",
             AirplaneModeState::Off => "off",
         };
+        let vpns: Vec<String> = state
+            .vpns
+            .iter()
+            .filter(|vpn| matches!(vpn, VpnState::Up { .. }))
+            .map(|vpn| view::vpn_name(&state.vpns, vpn))
+            .collect();
+        let vpn = if vpns.is_empty() {
+            "off".to_string()
+        } else {
+            vpns.join(", ")
+        };
         ToolTip {
             icon_name: self.icon_name(),
             icon_pixmap: self.icon_pixmap(),
             title: "Nettray".to_string(),
             description: format!(
-                "{}\nWired: {}\nAirplane mode: {airplane}",
+                "{}\nWired: {}\nVPN: {vpn}\nAirplane mode: {airplane}",
                 view::wifi_status_label(&state.wifi, state.wifi_powered),
                 if view::wired_online(&state.wired) {
                     "on"
@@ -642,6 +653,37 @@ mod tests {
     }
 
     #[test]
+    fn a_vpn_that_is_up_shows_in_the_icon_and_tooltip() {
+        let vpns = vec![
+            VpnState::Up {
+                profile: "home".to_string(),
+                kind: nettray_core::types::VpnKind::WireGuard,
+            },
+            VpnState::Down {
+                profile: "office".to_string(),
+                kind: nettray_core::types::VpnKind::OpenVPN,
+            },
+        ];
+        let (mut tray, _actions) = test_tray(Vec::new(), None, true);
+        assert!(tray.tool_tip().description.contains("VPN: off"));
+
+        let state = &mut tray.snapshot.as_mut().unwrap().state;
+        state.vpns = vpns;
+        state.wifi = WifiState::Connected {
+            ssid: "home".to_string(),
+            portal: PortalState::None,
+            signal: 90,
+        };
+        assert!(tray.tool_tip().description.contains("VPN: home\n"));
+        assert!(tray.icon_name().ends_with("nettray-wireless-4-vpn.png"));
+        let glyph = view::Glyph::Wireless {
+            level: 4,
+            vpn: true,
+        };
+        assert_pixmaps_equal(tray.icon_pixmap(), icons::icons(glyph));
+    }
+
+    #[test]
     fn disconnected_daemon_icon_and_pixmap_are_offline() {
         let (tray, _actions) = test_tray(Vec::new(), None, false);
         // The icon name is an absolute PNG path from the embedded theme.
@@ -767,12 +809,8 @@ mod tests {
 
     #[test]
     fn icon_names_point_at_installed_theme_pngs() {
-        for (glyph, name) in [
-            (view::Glyph::Airplane, "nettray-airplane"),
-            (view::Glyph::Wireless, "nettray-wireless"),
-            (view::Glyph::Wired, "nettray-wired"),
-            (view::Glyph::Offline, "nettray-offline"),
-        ] {
+        for glyph in view::Glyph::ALL {
+            let name = glyph.icon_name();
             let path = icons::icon_file_path(glyph).expect("embedded theme installed");
             assert!(
                 path.ends_with(&format!("32x32/apps/{name}.png")),
