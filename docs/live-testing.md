@@ -101,6 +101,10 @@ AppIndicator).
    scan does not change the number of lit arcs.
 9. The icons are readable at the bar's size on a dark and a light theme, and
    their edges are smooth, not jagged.
+10. After installing a version that renamed or dropped icons, restart the
+    tray: `~/.cache/nettray/icons/*/apps` holds only the icons the tray
+    uses. If the bar still shows an old picture, restart the bar once: it
+    keeps the image it loaded for a path even after the file changes.
 
 ## Daemon responsiveness
 
