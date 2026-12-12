@@ -47,8 +47,14 @@ fn airplane_mode_becomes_an_overlay_not_the_base_icon() {
         ..Default::default()
     };
 
-    assert_eq!(glyph(&state, true), Glyph::Wireless);
-    assert_eq!(icon_name(&state, true), "nettray-wireless");
+    assert_eq!(
+        glyph(&state, true),
+        Glyph::Wireless {
+            level: 4,
+            vpn: false
+        }
+    );
+    assert_eq!(icon_name(&state, true), "nettray-wireless-4");
     assert_eq!(overlay_glyph(&state), Some(Glyph::Airplane));
     assert_eq!(overlay_icon_name(&state), "nettray-airplane");
 
@@ -76,7 +82,7 @@ fn wired_connectivity_beats_the_airplane_overlay_for_the_base_icon() {
         },
         ..Default::default()
     };
-    assert_eq!(glyph(&state, true), Glyph::Wired);
+    assert_eq!(glyph(&state, true), Glyph::Wired { vpn: false });
     assert_eq!(icon_name(&state, true), "nettray-wired");
     assert_eq!(overlay_glyph(&state), Some(Glyph::Airplane));
 }
@@ -112,7 +118,99 @@ fn wired_online_beats_every_wifi_state() {
 
     // With the wired link gone, the same Wi-Fi states show wireless.
     state.wired.interfaces.clear();
-    assert_eq!(icon_name(&state, true), "nettray-wireless");
+    assert_eq!(icon_name(&state, true), "nettray-wireless-4");
+}
+
+#[test]
+fn the_wifi_icon_follows_the_signal_bars() {
+    for (signal, name) in [
+        (0, "nettray-wireless-1"),
+        (30, "nettray-wireless-1"),
+        (31, "nettray-wireless-2"),
+        (56, "nettray-wireless-3"),
+        (81, "nettray-wireless-4"),
+    ] {
+        let state = NettrayState {
+            wifi: WifiState::Connected {
+                ssid: "home".to_string(),
+                portal: PortalState::None,
+                signal,
+            },
+            ..Default::default()
+        };
+        assert_eq!(icon_name(&state, true), name, "signal {signal}");
+    }
+}
+
+#[test]
+fn a_scan_keeps_the_level_of_the_connected_network() {
+    // iwd reports a connected station that scans as Scanning.
+    let mut state = NettrayState {
+        wifi: WifiState::Scanning,
+        wifi_networks: vec![network("other", 90, false), network("home", 40, true)],
+        ..Default::default()
+    };
+    assert_eq!(icon_name(&state, true), "nettray-wireless-2");
+
+    // Without a connected network the full fan shows radio activity.
+    state.wifi_networks.clear();
+    assert_eq!(icon_name(&state, true), "nettray-wireless-4");
+    state.wifi = WifiState::Connecting;
+    assert_eq!(icon_name(&state, true), "nettray-wireless-4");
+}
+
+#[test]
+fn a_vpn_that_is_up_adds_the_lock() {
+    let mut state = NettrayState {
+        wifi: WifiState::Connected {
+            ssid: "home".to_string(),
+            portal: PortalState::None,
+            signal: 60,
+        },
+        vpns: vec![VpnState::Down {
+            profile: "office".to_string(),
+            kind: VpnKind::WireGuard,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(icon_name(&state, true), "nettray-wireless-3");
+
+    state.vpns.push(VpnState::Up {
+        profile: "home".to_string(),
+        kind: VpnKind::OpenVPN,
+    });
+    assert_eq!(
+        glyph(&state, true),
+        Glyph::Wireless {
+            level: 3,
+            vpn: true
+        }
+    );
+    assert_eq!(icon_name(&state, true), "nettray-wireless-3-vpn");
+
+    state.wired.interfaces.push(WiredInterface {
+        index: 2,
+        name: "eth0".to_string(),
+        operational_state: "routable".to_string(),
+        carrier_state: "carrier".to_string(),
+        online_state: "online".to_string(),
+        administrative_state: "configured".to_string(),
+        online: true,
+    });
+    assert_eq!(icon_name(&state, true), "nettray-wired-vpn");
+
+    // Offline has no lock: nothing goes through the VPN.
+    state.wired.interfaces.clear();
+    state.wifi = WifiState::Disconnected;
+    assert_eq!(icon_name(&state, true), "nettray-offline");
+}
+
+#[test]
+fn every_glyph_has_its_own_icon_name() {
+    let mut names: Vec<_> = Glyph::ALL.iter().map(|glyph| glyph.icon_name()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), Glyph::ALL.len());
 }
 
 #[test]
