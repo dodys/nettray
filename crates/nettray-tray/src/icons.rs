@@ -104,6 +104,10 @@ fn install() -> Option<PathBuf> {
         }
     }
 
+    let current: Vec<String> = writes
+        .iter()
+        .map(|(relative, _)| relative.clone())
+        .collect();
     for (relative, content) in writes {
         let path = theme_dir.join(relative);
         if std::fs::read(&path).is_ok_and(|existing| existing == content) {
@@ -121,7 +125,34 @@ fn install() -> Option<PathBuf> {
         }
     }
 
+    remove_unused_icons(&theme_dir, &current);
     Some(theme_dir)
+}
+
+/// Removes icons that earlier nettray versions wrote and this one no
+/// longer uses (renamed or dropped glyphs). Only `nettray-*.png` files in
+/// the theme's own size directories are considered; `current` lists the
+/// theme-relative paths just written.
+fn remove_unused_icons(theme_dir: &std::path::Path, current: &[String]) {
+    for size in SIZES {
+        let relative_dir = format!("{size}x{size}/apps");
+        let Ok(entries) = std::fs::read_dir(theme_dir.join(&relative_dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let ours = name.starts_with("nettray-") && name.ends_with(".png");
+            if !ours || current.contains(&format!("{relative_dir}/{name}")) {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(entry.path()) {
+                log::warn!("failed to remove unused icon {name}: {error}");
+            }
+        }
+    }
 }
 
 /// Encodes an ARGB32 icon as an RGBA PNG.
@@ -568,6 +599,35 @@ mod tests {
                 assert_eq!(argb, icon.data, "{glyph:?} at {} px", icon.width);
             }
         }
+    }
+
+    #[test]
+    fn unused_icons_are_removed_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("nettray-icons-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let apps = dir.join("32x32/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        for name in [
+            "nettray-wired.png",
+            "nettray-wireless.png",
+            "other.png",
+            "nettray-notes.txt",
+        ] {
+            std::fs::write(apps.join(name), "").unwrap();
+        }
+
+        remove_unused_icons(&dir, &["32x32/apps/nettray-wired.png".to_string()]);
+
+        let mut left: Vec<_> = std::fs::read_dir(&apps)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            left,
+            ["nettray-notes.txt", "nettray-wired.png", "other.png"]
+        );
     }
 
     #[test]
