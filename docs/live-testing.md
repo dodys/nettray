@@ -83,7 +83,7 @@ AppIndicator).
 2. The icon updates live on connect and disconnect, without opening the menu.
 3. The icon name is an absolute PNG path under `~/.cache/nettray/icons`.
 4. No state shows a question-mark fallback icon: check wired, wireless,
-   offline, airplane mode and daemon unreachable.
+   offline, airplane mode, a VPN up, and daemon unreachable.
 5. With a wired interface online, the icon stays wired whatever Wi-Fi does
    (power on, scan, connect).
 6. Start the tray before the bar: quit the bar, run
@@ -91,6 +91,16 @@ AppIndicator).
    `no system tray host available yet` and keeps running; once the bar is
    up it logs `registered with the system tray host` and the icon appears.
    The same happens when the bar is restarted while the tray runs.
+7. Bring a VPN up (`vpn up <name>` or its tray lever): a lock appears in the
+   bottom-right corner of the wired or Wi-Fi icon, and the tooltip lists the
+   profile under `VPN:`. Bring it down: the lock goes away and the tooltip
+   says `VPN: off`. With Wi-Fi and wired both down, the icon is the offline
+   one, without a lock, even while a VPN is up.
+8. On Wi-Fi, the lit arcs follow the signal bars shown in the menu: move away
+   from the access point and the icon drops from three arcs to fewer. A Wi-Fi
+   scan does not change the number of lit arcs.
+9. The icons are readable at the bar's size on a dark and a light theme, and
+   their edges are smooth, not jagged.
 
 ## Daemon responsiveness
 
