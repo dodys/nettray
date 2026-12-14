@@ -35,7 +35,12 @@ AppIndicator).
    records `was_blocked_before: true`).
 5. Restart the daemon with airplane mode on: the block is re-applied. With
    airplane mode off, the restart changes nothing.
-6. The tray's `Airplane mode` lever and the overlay icon follow every change.
+6. The tray's `Airplane mode` lever and the tooltip's `Airplane mode:` line
+   follow every change. On hosts that draw SNI overlay icons (KDE Plasma),
+   a plane overlay appears on the icon while airplane mode is on, on wired
+   and Wi-Fi alike. ironbar does not draw overlays: there the base icon only
+   changes because Wi-Fi drops (it shows offline), and on wired it stays
+   the Ethernet jack.
 
 ## Wired
 
