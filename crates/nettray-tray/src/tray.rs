@@ -17,6 +17,7 @@ pub enum Action {
     Scan,
     Connect(String),
     Disconnect,
+    OpenPortal(String),
     Wired {
         interfaces: Vec<String>,
         enabled: bool,
@@ -151,6 +152,18 @@ impl TrayState {
         .into()
     }
 
+    /// Opens the sign-in page of the Wi-Fi network's captive portal;
+    /// disabled while there is none.
+    fn portal_item(&self) -> MenuItem<Self> {
+        let state = self.state();
+        let url = view::portal_url(&state).filter(|_| self.daemon_connected);
+        self.action_item(
+            "Open portal…",
+            url.is_some(),
+            Action::OpenPortal(url.unwrap_or_default().to_string()),
+        )
+    }
+
     fn airplane_lever(&self) -> MenuItem<Self> {
         let on = matches!(self.state().airplane, AirplaneModeState::On { .. });
         self.action_item(
@@ -198,6 +211,7 @@ impl TrayState {
     fn build_menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             self.wifi_submenu(),
+            self.portal_item(),
             self.wired_lever(),
             self.vpn_submenu(),
             self.airplane_lever(),
@@ -435,6 +449,7 @@ mod tests {
             labels(&tray.build_menu()),
             [
                 "Wi-Fi networkssubmenu",
+                "Open portal…",
                 "Wired: On  ──●",
                 "VPNsubmenu",
                 "Airplane mode: Off ○──",
@@ -457,9 +472,10 @@ mod tests {
             })
             .collect();
 
-        // Wi-Fi submenu, Wired lever, VPN submenu, Airplane lever — all
-        // disabled (the VPN submenu has no profiles); Quit stays enabled.
-        assert_eq!(enabled_flags, [false, false, false, false, true]);
+        // Wi-Fi submenu, portal item, Wired lever, VPN submenu, Airplane
+        // lever — all disabled (no portal, no VPN profiles); Quit stays
+        // enabled.
+        assert_eq!(enabled_flags, [false, false, false, false, false, true]);
     }
 
     #[test]
@@ -604,6 +620,48 @@ mod tests {
                 enabled: true,
             }) if interfaces == &vec!["eth0".to_string()]
         ));
+    }
+
+    fn portal_enabled(tray: &TrayState) -> bool {
+        tray.build_menu()
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Open portal…" => Some(item.enabled),
+                _ => None,
+            })
+            .expect("the portal item is always in the menu")
+    }
+
+    #[test]
+    fn open_portal_follows_the_captive_portal() {
+        let (mut tray, mut actions) = test_tray(vec![wifi_network("cafe", 60, true)], None, true);
+        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
+            ssid: "cafe".to_string(),
+            portal: PortalState::None,
+            signal: 60,
+        };
+        assert!(!portal_enabled(&tray), "disabled without a portal");
+
+        tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
+            ssid: "cafe".to_string(),
+            portal: PortalState::Captive {
+                url: "http://portal.test/login".to_string(),
+            },
+            signal: 60,
+        };
+        assert!(portal_enabled(&tray));
+        let mut target = test_tray(Vec::new(), None, true).0;
+        click(tray.build_menu(), "Open portal…", &mut target);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::OpenPortal(ref url)) if url == "http://portal.test/login"
+        ));
+
+        tray.daemon_connected = false;
+        assert!(
+            !portal_enabled(&tray),
+            "disabled while the daemon is unreachable"
+        );
     }
 
     #[test]

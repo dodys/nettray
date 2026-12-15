@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 mod icons;
 mod passphrase;
+mod portal;
 mod tray;
 mod view;
 
@@ -253,6 +254,16 @@ async fn action_worker(
                     Ok(_) => log::info!("wifi disconnect ok"),
                     Err(error) => log::warn!("wifi disconnect failed: {error}"),
                 }
+            }
+            Action::OpenPortal(url) => {
+                log::info!("tray action: open portal {url}");
+                // xdg-open may wait for the browser; do not hold up other
+                // actions meanwhile.
+                tokio::spawn(async move {
+                    if let Err(error) = portal::open(&url).await {
+                        log::warn!("opening the portal failed: {error}");
+                    }
+                });
             }
             Action::Connect(ssid) => {
                 log::info!("tray action: connect ssid={ssid}");
