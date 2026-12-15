@@ -47,6 +47,12 @@ async fn main() -> Result<(), DaemonError> {
         log::warn!("vpn event monitoring unavailable: {error}");
     }
 
+    if let Err(error) =
+        DaemonState::spawn_portal_monitor(&daemon_state, state::PortalTiming::default()).await
+    {
+        log::warn!("captive portal detection unavailable: {error}");
+    }
+
     log::info!("Nettray-daemon ready");
     sd_notify_ready();
 

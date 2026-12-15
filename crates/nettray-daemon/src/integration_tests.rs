@@ -17,11 +17,12 @@ use nettray_core::types::{
 use tokio::sync::{mpsc, watch};
 
 use crate::actions::airplane::AirplaneControl;
+use crate::backends::portal::{PortalProbe, ProbeResult};
 use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::WifiBackend;
 use crate::backends::wired::WiredControl;
 use crate::prefer_wired::PreferWired;
-use crate::state::{DaemonState, dispatch};
+use crate::state::{DaemonState, PortalTiming, dispatch};
 
 // ---------------------------------------------------------------- fakes
 
@@ -352,6 +353,38 @@ impl AirplaneControl for FakeAirplane {
     }
 }
 
+/// A portal check that answers what the test sets.
+#[derive(Clone)]
+struct FakePortal {
+    answer: Arc<std::sync::Mutex<ProbeResult>>,
+    checks: Arc<AtomicUsize>,
+}
+
+impl FakePortal {
+    fn new(answer: ProbeResult) -> Self {
+        Self {
+            answer: Arc::new(std::sync::Mutex::new(answer)),
+            checks: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn answer(&self, answer: ProbeResult) {
+        *self.answer.lock().unwrap() = answer;
+    }
+}
+
+#[async_trait]
+impl PortalProbe for FakePortal {
+    async fn check(&self) -> ProbeResult {
+        self.checks.fetch_add(1, Ordering::SeqCst);
+        self.answer.lock().unwrap().clone()
+    }
+
+    async fn spawn_change_monitor(&self, _events: mpsc::UnboundedSender<()>) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------- harness
 
 struct Harness {
@@ -432,6 +465,14 @@ fn guest_network(known: bool, connected: bool) -> WifiNetwork {
 }
 
 async fn harness(networks: Vec<WifiNetwork>, prefer_wired: bool) -> Harness {
+    harness_with_portal(networks, prefer_wired, None).await
+}
+
+async fn harness_with_portal(
+    networks: Vec<WifiNetwork>,
+    prefer_wired: bool,
+    portal: Option<FakePortal>,
+) -> Harness {
     let (fake_wifi, _wifi_inner) = FakeWifi::new(networks);
     let (fake_wired, wired_inner) = FakeWired::new();
     let (fake_airplane, _airplane_inner) = FakeAirplane::new();
@@ -443,6 +484,7 @@ async fn harness(networks: Vec<WifiNetwork>, prefer_wired: bool) -> Harness {
         VpnRegistry::new(vec![Box::new(fake_vpn.clone())]),
         Box::new(fake_airplane),
         PreferWired::with_debounce(prefer_wired, Duration::from_millis(20)),
+        portal.map(|portal| Box::new(portal) as Box<dyn PortalProbe>),
     );
     let receiver = daemon.subscribe();
 
@@ -456,6 +498,17 @@ async fn harness(networks: Vec<WifiNetwork>, prefer_wired: bool) -> Harness {
     DaemonState::spawn_vpn_monitor(&state)
         .await
         .expect("vpn monitor");
+    DaemonState::spawn_portal_monitor(
+        &state,
+        PortalTiming {
+            settle: Duration::from_millis(5),
+            recheck: Duration::from_millis(20),
+            retry: Duration::from_millis(5),
+            retry_max: Duration::from_millis(20),
+        },
+    )
+    .await
+    .expect("portal monitor");
 
     Harness {
         state,
@@ -879,4 +932,173 @@ async fn vpn_requests_take_an_optional_kind() {
         response.error.expect("unknown kind").code,
         ErrorCode::InvalidParams
     );
+}
+
+/// Polls `condition`, for things that do not change the published state.
+async fn wait_until(description: &str, condition: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn portal_of(state: &NettrayState) -> Option<PortalState> {
+    match &state.wifi {
+        WifiState::Connected { portal, .. } => Some(portal.clone()),
+        _ => None,
+    }
+}
+
+fn captive(url: &str) -> PortalState {
+    PortalState::Captive {
+        url: url.to_string(),
+    }
+}
+
+/// Connected to a network with a portal → the state carries the sign-in
+/// URL, Wi-Fi refreshes keep it, and signing in clears it.
+#[tokio::test]
+async fn a_captive_portal_follows_the_connected_network() {
+    let portal = FakePortal::new(ProbeResult::Captive("http://portal.test/login".to_string()));
+    let harness = harness_with_portal(
+        vec![guest_network(false, false)],
+        false,
+        Some(portal.clone()),
+    )
+    .await;
+    let mut receiver = harness.receiver.clone();
+
+    let response = request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    assert!(response.error.is_none());
+    wait_for(&mut receiver, "captive portal", |state| {
+        portal_of(state) == Some(captive("http://portal.test/login"))
+    })
+    .await;
+
+    // iwd knows nothing about portals: a Wi-Fi refresh keeps the verdict,
+    // and Wi-Fi answers carry it too.
+    harness.wifi.notify_daemon();
+    let response = request(&harness, "wifi.scan", serde_json::Value::Null).await;
+    let status: WifiStatus = serde_json::from_value(response.result.expect("scan result")).unwrap();
+    assert!(matches!(
+        status.state,
+        WifiState::Connected {
+            portal: PortalState::Captive { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        portal_of(&harness.state.subscribe().borrow().state),
+        Some(captive("http://portal.test/login"))
+    );
+
+    // Signing in: the recheck sees the network open.
+    portal.answer(ProbeResult::Online);
+    wait_for(&mut receiver, "portal cleared", |state| {
+        portal_of(state) == Some(PortalState::None)
+    })
+    .await;
+}
+
+/// A new connection starts without a portal; the verdict belongs to the
+/// network it was found on.
+#[tokio::test]
+async fn the_portal_verdict_is_forgotten_on_disconnect() {
+    let portal = FakePortal::new(ProbeResult::Captive("http://portal.test/".to_string()));
+    let harness = harness_with_portal(
+        vec![guest_network(false, false)],
+        false,
+        Some(portal.clone()),
+    )
+    .await;
+    let mut receiver = harness.receiver.clone();
+
+    request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    wait_for(&mut receiver, "captive portal", |state| {
+        matches!(portal_of(state), Some(PortalState::Captive { .. }))
+    })
+    .await;
+
+    request(&harness, "wifi.disconnect", serde_json::Value::Null).await;
+    wait_for(&mut receiver, "disconnected", |state| {
+        matches!(state.wifi, WifiState::Disconnected)
+    })
+    .await;
+
+    // Reconnect to a network that is now open: the old verdict is gone.
+    portal.answer(ProbeResult::Online);
+    let response = request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    let status: WifiStatus =
+        serde_json::from_value(response.result.expect("connect result")).unwrap();
+    assert!(matches!(
+        status.state,
+        WifiState::Connected {
+            portal: PortalState::None,
+            ..
+        }
+    ));
+    let checks = portal.checks.load(Ordering::SeqCst);
+    wait_until("checked again", || {
+        portal.checks.load(Ordering::SeqCst) > checks
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        portal_of(&harness.state.subscribe().borrow().state),
+        Some(PortalState::None)
+    );
+}
+
+/// A check that cannot run (no address yet, DNS failing) is retried.
+#[tokio::test]
+async fn a_portal_check_that_cannot_run_is_retried() {
+    let portal = FakePortal::new(ProbeResult::Unavailable("no address yet".to_string()));
+    let harness = harness_with_portal(
+        vec![guest_network(false, false)],
+        false,
+        Some(portal.clone()),
+    )
+    .await;
+    let mut receiver = harness.receiver.clone();
+
+    request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    wait_until("a retried check", || {
+        portal.checks.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    assert_eq!(
+        portal_of(&receiver.borrow().state),
+        Some(PortalState::None),
+        "a check that could not run changes nothing"
+    );
+
+    portal.answer(ProbeResult::Captive("http://portal.test/".to_string()));
+    wait_for(&mut receiver, "captive portal after a retry", |state| {
+        matches!(portal_of(state), Some(PortalState::Captive { .. }))
+    })
+    .await;
 }

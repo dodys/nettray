@@ -9,7 +9,8 @@ use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateHub;
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, VpnKind, VpnState, WifiState, WifiStatus, WiredState,
+    AirplaneModeState, NettrayState, PortalState, VpnKind, VpnState, WifiState, WifiStatus,
+    WiredState,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -18,6 +19,7 @@ use nettray_core::state::StateSnapshot;
 
 use crate::actions::airplane::{AirplaneControl, AirplaneMode};
 use crate::backends::openvpn::OpenvpnBackend;
+use crate::backends::portal::{HttpPortalProbe, PortalProbe, ProbeResult};
 use crate::backends::vpn::{VpnCredentials, VpnRegistry};
 use crate::backends::wifi_iwd::{IwdWifiBackend, WifiBackend};
 use crate::backends::wired::{WiredBackend, WiredControl};
@@ -30,6 +32,32 @@ pub(crate) type SharedDaemonState = Arc<DaemonState>;
 /// and networkd send one `PropertiesChanged` per changed property, so a
 /// single transition arrives as a burst; the burst costs one refresh.
 const COALESCE_WINDOW: Duration = Duration::from_millis(50);
+
+/// When the captive portal check runs.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PortalTiming {
+    /// Wait after a new Wi-Fi connection or a networkd change, so DHCP can
+    /// finish first.
+    pub(crate) settle: Duration,
+    /// How often a network with a portal is checked again, to notice the
+    /// sign-in.
+    pub(crate) recheck: Duration,
+    /// First retry after a check that could not run; doubles up to
+    /// `retry_max`.
+    pub(crate) retry: Duration,
+    pub(crate) retry_max: Duration,
+}
+
+impl Default for PortalTiming {
+    fn default() -> Self {
+        Self {
+            settle: Duration::from_secs(1),
+            recheck: Duration::from_secs(10),
+            retry: Duration::from_secs(2),
+            retry_max: Duration::from_secs(60),
+        }
+    }
+}
 
 /// The daemon: backends, the state model and the state hub.
 ///
@@ -47,6 +75,11 @@ pub(crate) struct DaemonState {
     wifi: Box<dyn WifiBackend>,
     wired: Box<dyn WiredControl>,
     vpn: VpnRegistry,
+    /// Captive portal check; `None` when detection is turned off.
+    portal_probe: Option<Box<dyn PortalProbe>>,
+    /// The last portal verdict and the network it is for. A Wi-Fi refresh
+    /// re-applies it while the same network stays connected.
+    portal: StdMutex<Option<(String, PortalState)>>,
     airplane_ops: Mutex<()>,
     wifi_ops: Mutex<()>,
     wired_ops: Mutex<()>,
@@ -79,6 +112,18 @@ impl DaemonState {
         if let Err(error) = vpn.adopt_orphans().await {
             log::warn!("vpn adoption failed: {error}");
         }
+        let portal_probe: Option<Box<dyn PortalProbe>> = if config.portal.enabled {
+            match HttpPortalProbe::new(&config.portal).await {
+                Ok(probe) => Some(Box::new(probe)),
+                Err(error) => {
+                    log::warn!("captive portal detection disabled: {error}");
+                    None
+                }
+            }
+        } else {
+            log::info!("captive portal detection is turned off");
+            None
+        };
 
         Ok(Self::from_parts(
             Box::new(wifi),
@@ -86,6 +131,7 @@ impl DaemonState {
             vpn,
             Box::new(airplane),
             PreferWired::new(config.prefer_wired.enabled),
+            portal_probe,
         ))
     }
 
@@ -98,8 +144,9 @@ impl DaemonState {
         vpn: VpnRegistry,
         airplane: Box<dyn AirplaneControl>,
         prefer_wired: PreferWired,
+        portal_probe: Option<Box<dyn PortalProbe>>,
     ) -> Self {
-        Self::from_parts(wifi, wired, vpn, airplane, prefer_wired)
+        Self::from_parts(wifi, wired, vpn, airplane, prefer_wired, portal_probe)
     }
 
     fn from_parts(
@@ -108,6 +155,7 @@ impl DaemonState {
         vpn: VpnRegistry,
         airplane: Box<dyn AirplaneControl>,
         prefer_wired: PreferWired,
+        portal_probe: Option<Box<dyn PortalProbe>>,
     ) -> Self {
         Self {
             state: StdMutex::new(NettrayState::default()),
@@ -116,6 +164,8 @@ impl DaemonState {
             wifi,
             wired,
             vpn,
+            portal_probe,
+            portal: StdMutex::new(None),
             airplane_ops: Mutex::new(()),
             wifi_ops: Mutex::new(()),
             wired_ops: Mutex::new(()),
@@ -149,7 +199,7 @@ impl DaemonState {
 
         self.update(|state| {
             match wifi {
-                Ok(status) => apply_wifi_status(state, &status),
+                Ok(status) => self.apply_wifi_status(state, &status),
                 Err(error) => log::warn!("wifi refresh failed: {error}"),
             }
             match airplane {
@@ -202,7 +252,7 @@ impl DaemonState {
                 log::info!("prefer_wired: wired link is routable; disconnecting wifi");
                 let _ops = self.wifi_ops.lock().await;
                 match self.wifi.disconnect().await {
-                    Ok(status) => self.update(|state| apply_wifi_status(state, &status)),
+                    Ok(status) => self.update(|state| self.apply_wifi_status(state, &status)),
                     Err(error) => log::warn!("prefer_wired wifi disconnect failed: {error}"),
                 }
             }
@@ -210,7 +260,7 @@ impl DaemonState {
                 log::info!("prefer_wired: wired link went away; reconnecting wifi");
                 let _ops = self.wifi_ops.lock().await;
                 match self.wifi.autoconnect().await {
-                    Ok(status) => self.update(|state| apply_wifi_status(state, &status)),
+                    Ok(status) => self.update(|state| self.apply_wifi_status(state, &status)),
                     Err(error) => log::warn!("prefer_wired wifi reconnect failed: {error}"),
                 }
             }
@@ -219,7 +269,7 @@ impl DaemonState {
 
     async fn refresh_wifi(&self) -> io::Result<WifiStatus> {
         let wifi = self.wifi.status().await?;
-        self.update(|state| apply_wifi_status(state, &wifi));
+        self.update(|state| self.apply_wifi_status(state, &wifi));
         Ok(wifi)
     }
 
@@ -294,12 +344,176 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Applies a Wi-Fi status to the state model. iwd knows nothing about
+    /// portals, so the portal verdict for the connected network is carried
+    /// over from the portal check.
+    fn apply_wifi_status(&self, state: &mut NettrayState, status: &WifiStatus) {
+        state.wifi = status.state.clone();
+        state.wifi_networks = status.networks.clone();
+        state.wifi_powered = status.powered;
+
+        let mut verdict = self.portal.lock().unwrap_or_else(PoisonError::into_inner);
+        // A verdict belongs to one connection: once the station is off that
+        // network, drop it here rather than wait for the portal loop, so a
+        // quick reconnect cannot inherit it.
+        if verdict.as_ref().map(|(ssid, _)| ssid) != connected_ssid(state).as_ref() {
+            *verdict = None;
+        }
+        if let WifiState::Connected { ssid, portal, .. } = &mut state.wifi
+            && let Some((verdict_ssid, verdict_portal)) = verdict.as_ref()
+            && verdict_ssid == ssid
+        {
+            *portal = verdict_portal.clone();
+        }
+    }
+
+    /// Records the portal verdict for `ssid` (or forgets it, for `None`)
+    /// and publishes it.
+    fn set_portal(&self, ssid: Option<&str>, portal: PortalState) {
+        {
+            let mut verdict = self.portal.lock().unwrap_or_else(PoisonError::into_inner);
+            let new = ssid.map(|ssid| (ssid.to_string(), portal.clone()));
+            if *verdict == new {
+                return;
+            }
+            *verdict = new;
+        }
+        match (&portal, ssid) {
+            (PortalState::Captive { url }, Some(ssid)) => {
+                log::info!("captive portal on {ssid}: sign in at {url}")
+            }
+            (PortalState::None, Some(ssid)) => log::debug!("no captive portal known on {ssid}"),
+            _ => {}
+        }
+        self.update(|state| {
+            if let WifiState::Connected {
+                ssid: connected,
+                portal: current,
+                ..
+            } = &mut state.wifi
+                && Some(connected.as_str()) == ssid
+            {
+                *current = portal;
+            }
+        });
+    }
+
+    /// Starts captive portal detection, if it is turned on.
+    ///
+    /// A check runs shortly after every new Wi-Fi connection and after
+    /// networkd reports a change (such as DHCP finishing). While a network
+    /// has a portal it is checked again every `recheck`, so the sign-in is
+    /// noticed. A check that cannot run is retried with backoff.
+    pub(crate) async fn spawn_portal_monitor(
+        state: &SharedDaemonState,
+        timing: PortalTiming,
+    ) -> Result<(), io::Error> {
+        let Some(probe) = state.portal_probe.as_ref() else {
+            return Ok(());
+        };
+        let (events, changes) = mpsc::unbounded_channel();
+        probe.spawn_change_monitor(events).await?;
+
+        let state = Arc::clone(state);
+        let snapshots = state.subscribe();
+        tokio::spawn(async move { state.portal_loop(snapshots, changes, timing).await });
+        Ok(())
+    }
+
+    async fn portal_loop(
+        self: Arc<Self>,
+        mut snapshots: watch::Receiver<StateSnapshot>,
+        mut changes: mpsc::UnboundedReceiver<()>,
+        timing: PortalTiming,
+    ) {
+        let Some(probe) = self.portal_probe.as_ref() else {
+            return;
+        };
+        let mut tracked: Option<String> = None;
+        let mut next: Option<tokio::time::Instant> = None;
+        let mut retry = timing.retry;
+        // Without networkd change events, checks still run on new
+        // connections and on the timers.
+        let mut changes_open = true;
+
+        // The state may already be connected when the monitor starts.
+        snapshots.mark_changed();
+        loop {
+            let due = async {
+                match next {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                changed = snapshots.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let ssid = connected_ssid(&snapshots.borrow_and_update().state);
+                    if ssid != tracked {
+                        tracked = ssid;
+                        retry = timing.retry;
+                        self.set_portal(tracked.as_deref(), PortalState::None);
+                        next = tracked
+                            .as_ref()
+                            .map(|_| tokio::time::Instant::now() + timing.settle);
+                    }
+                }
+                change = changes.recv(), if changes_open => {
+                    if change.is_none() {
+                        changes_open = false;
+                        continue;
+                    }
+                    while changes.try_recv().is_ok() {}
+                    if tracked.is_some() {
+                        let soon = tokio::time::Instant::now() + timing.settle;
+                        next = Some(next.map_or(soon, |current| current.min(soon)));
+                    }
+                }
+                () = due => {
+                    next = None;
+                    let Some(ssid) = tracked.clone() else {
+                        continue;
+                    };
+                    let result = probe.check().await;
+                    // The network may have changed while the check ran; the
+                    // next snapshot takes care of that.
+                    if connected_ssid(&self.events.current().state).as_ref() != Some(&ssid) {
+                        continue;
+                    }
+                    let now = tokio::time::Instant::now();
+                    match result {
+                        ProbeResult::Online => {
+                            retry = timing.retry;
+                            self.set_portal(Some(&ssid), PortalState::None);
+                        }
+                        ProbeResult::Captive(url) => {
+                            retry = timing.retry;
+                            self.set_portal(Some(&ssid), PortalState::Captive { url });
+                            next = Some(now + timing.recheck);
+                        }
+                        ProbeResult::Unavailable(reason) => {
+                            log::debug!("portal check on {ssid} could not run: {reason}");
+                            next = Some(now + retry);
+                            retry = (retry * 2).min(timing.retry_max);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Publishes a Wi-Fi operation's result and builds its response. Called
     /// with `wifi_ops` held, so results publish in operation order.
     fn wifi_reply(&self, id: String, action: &str, result: io::Result<WifiStatus>) -> Response {
         match result {
-            Ok(status) => {
-                self.update(|state| apply_wifi_status(state, &status));
+            Ok(mut status) => {
+                self.update(|state| {
+                    self.apply_wifi_status(state, &status);
+                    // Answer with the portal verdict the state carries.
+                    status.state = state.wifi.clone();
+                });
                 json_response(id, &status)
             }
             Err(error) => {
@@ -542,10 +756,19 @@ where
     });
 }
 
-fn apply_wifi_status(state: &mut NettrayState, status: &WifiStatus) {
-    state.wifi = status.state.clone();
-    state.wifi_networks = status.networks.clone();
-    state.wifi_powered = status.powered;
+/// The Wi-Fi network the station is on, if any. iwd reports a connected
+/// station that scans as `Scanning`; the network list still marks the
+/// connected network then.
+fn connected_ssid(state: &NettrayState) -> Option<String> {
+    match &state.wifi {
+        WifiState::Connected { ssid, .. } => Some(ssid.clone()),
+        WifiState::Scanning => state
+            .wifi_networks
+            .iter()
+            .find(|network| network.connected)
+            .map(|network| network.ssid.clone()),
+        WifiState::Connecting | WifiState::Disconnected => None,
+    }
 }
 
 fn json_response(id: String, value: &impl Serialize) -> Response {
