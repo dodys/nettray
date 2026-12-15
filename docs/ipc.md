@@ -9,8 +9,9 @@ the nettray daemon, tray, and CLI over a Unix domain socket.
 
 ## Transport
 
-- **Socket:** `/run/nettray/nettray.sock`, mode `0660`, owned by
-  `root:wheel`. Socket permissions are the only authentication boundary —
+- **Socket:** `/run/nettray/nettray.sock`, mode `0660`, owned by root and
+  the admin group set in the systemd unit at packaging time (`wheel` on
+  Arch, `sudo` on Debian/Ubuntu). Socket permissions are the only authentication boundary —
   there is no polkit and no dedicated group. Production deployments may rely
   on systemd socket ownership/mode instead.
 - **Override:** `NETTRAY_SOCK` replaces the default path in both daemon and

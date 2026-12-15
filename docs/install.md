@@ -41,12 +41,14 @@ commented default `/etc/nettray/config.toml`.
 git clone https://github.com/dodys/nettray
 cd nettray
 libexec=/usr/lib/nettray   # e.g. /usr/libexec/nettray on Fedora
+group=wheel                # your distribution's admin group: sudo on Debian/Ubuntu
 NETTRAY_LIBEXEC_DIR=$libexec cargo build --locked --release --workspace
 
 sudo install -Dm755 target/release/nettray /usr/bin/nettray
 sudo install -Dm755 target/release/nettray-daemon "$libexec/nettray-daemon"
 sudo install -Dm755 target/release/nettray-tray "$libexec/nettray-tray"
-sed "s|@LIBEXEC_DIR@|$libexec|" packaging/systemd/nettray-daemon.service |
+sed -e "s|@LIBEXEC_DIR@|$libexec|" -e "s|@GROUP@|$group|" \
+  packaging/systemd/nettray-daemon.service |
   sudo install -Dm644 /dev/stdin /usr/lib/systemd/system/nettray-daemon.service
 sudo install -Dm644 packaging/xdg/nettray-tray.desktop \
   /etc/xdg/autostart/nettray-tray.desktop
@@ -57,13 +59,14 @@ sudo systemctl enable --now nettray-daemon.service
 
 ## Socket permissions
 
-The daemon listens on `/run/nettray/nettray.sock` with mode `0660`,
-owned `root:wheel` (the unit's `Group=wheel` owns the `RuntimeDirectory`).
-Socket permissions are the **only** authentication boundary — anything that
-can connect to the socket can control networking.
+The daemon listens on `/run/nettray/nettray.sock` with mode `0660`, owned
+by root and the group set in the unit's `Group=` (chosen when the unit is
+installed: `wheel` in the Arch package). Socket permissions are the
+**only** authentication boundary — anything that can connect to the socket
+can control networking.
 
-- Desktop user in the `wheel` group: nothing to do.
-- Otherwise add the user to `wheel`, or override the ownership/mode in a
+- Desktop user in that group: nothing to do.
+- Otherwise add the user to it, or override the ownership/mode in a
   systemd drop-in (`systemctl edit nettray-daemon`).
 
 ## Wi-Fi addressing (required)

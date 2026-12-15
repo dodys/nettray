@@ -16,8 +16,8 @@ built as three small pieces behind one command, `nettray`:
 
 Tray and CLI never touch iwd, networkd, netlink, or rfkill directly. They
 speak versioned JSON over a Unix socket at `/run/nettray/nettray.sock`
-(`0660 root:wheel` — the socket permissions are the only authentication
-boundary). The protocol is documented in [`docs/ipc.md`](docs/ipc.md).
+(`0660`, owned by root and the distribution's admin group, `wheel` on
+Arch — the socket permissions are the only authentication boundary). The protocol is documented in [`docs/ipc.md`](docs/ipc.md).
 
 ```
 tray ─┐
