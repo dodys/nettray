@@ -6,18 +6,20 @@ After=iwd.service systemd-networkd.service
 
 [Service]
 Type=notify
-# The directory below is filled in at packaging time (packaging/aur/PKGBUILD).
+# The directory and the group below are filled in at packaging time
+# (packaging/aur/PKGBUILD). The group is the distribution's admin group:
+# wheel on Arch and Fedora, sudo on Debian and Ubuntu.
 ExecStart=@LIBEXEC_DIR@/nettray-daemon
 User=root
-Group=wheel
+Group=@GROUP@
 RuntimeDirectory=nettray
 RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=2
 
-# The daemon listens on /run/nettray/nettray.sock (0660, root:wheel).
-# The socket permissions are the only authentication boundary: add the
-# desktop user to the wheel group, or relax the mode/ownership here.
+# The daemon listens on /run/nettray/nettray.sock (0660, root and the group
+# above). The socket permissions are the only authentication boundary: add
+# the desktop user to that group, or relax the mode/ownership here.
 
 [Install]
 WantedBy=multi-user.target

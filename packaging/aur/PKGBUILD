@@ -23,6 +23,8 @@ options=(!lto)
 # Where the daemon and tray live; nettray --daemon/--tray and the systemd
 # unit both point here.
 _libexecdir="/usr/lib/$pkgname"
+# Group that owns the daemon's socket: Arch's admin group.
+_group=wheel
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -48,7 +50,8 @@ package() {
   install -Dm755 target/release/nettray-daemon "$pkgdir$_libexecdir/nettray-daemon"
   install -Dm755 target/release/nettray-tray "$pkgdir$_libexecdir/nettray-tray"
 
-  sed "s|@LIBEXEC_DIR@|$_libexecdir|" packaging/systemd/nettray-daemon.service |
+  sed -e "s|@LIBEXEC_DIR@|$_libexecdir|" -e "s|@GROUP@|$_group|" \
+    packaging/systemd/nettray-daemon.service |
     install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/system/nettray-daemon.service"
 
   install -Dm644 packaging/xdg/nettray-tray.desktop \
