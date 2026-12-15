@@ -188,14 +188,33 @@ pub fn wifi_status_label(wifi: &WifiState, powered: bool) -> String {
         WifiState::Disconnected => "Wi-Fi: disconnected".to_string(),
         WifiState::Scanning => "Wi-Fi: scanning…".to_string(),
         WifiState::Connecting => "Wi-Fi: connecting…".to_string(),
-        WifiState::Connected { ssid, signal, .. } => {
+        WifiState::Connected {
+            ssid,
+            signal,
+            portal,
+        } => {
             let bars = signal_bars(*signal);
-            if bars.is_empty() {
+            let mut label = if bars.is_empty() {
                 format!("Wi-Fi: connected to {ssid} ({signal}%)")
             } else {
                 format!("Wi-Fi: connected to {ssid} {bars} ({signal}%)")
+            };
+            if matches!(portal, PortalState::Captive { .. }) {
+                label.push_str(", sign-in required");
             }
+            label
         }
+    }
+}
+
+/// The captive portal's sign-in URL, while the Wi-Fi network has one.
+pub fn portal_url(state: &NettrayState) -> Option<&str> {
+    match &state.wifi {
+        WifiState::Connected {
+            portal: PortalState::Captive { url },
+            ..
+        } => Some(url),
+        _ => None,
     }
 }
 

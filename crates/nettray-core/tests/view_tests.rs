@@ -5,7 +5,8 @@ use nettray_core::types::{
 };
 use nettray_core::view::{
     Glyph, glyph, icon_name, lever_label, network_label, overlay_glyph, overlay_icon_name,
-    security_label, signal_bars, sorted_networks, vpn_name, wifi_status_label, wired_online,
+    portal_url, security_label, signal_bars, sorted_networks, vpn_name, wifi_status_label,
+    wired_online,
 };
 
 fn network(ssid: &str, signal: u8, connected: bool) -> WifiNetwork {
@@ -203,6 +204,36 @@ fn a_vpn_that_is_up_adds_the_lock() {
     state.wired.interfaces.clear();
     state.wifi = WifiState::Disconnected;
     assert_eq!(icon_name(&state, true), "nettray-offline");
+}
+
+#[test]
+fn a_captive_portal_shows_in_the_label_and_gives_its_url() {
+    let mut state = NettrayState {
+        wifi: WifiState::Connected {
+            ssid: "cafe".to_string(),
+            portal: PortalState::None,
+            signal: 60,
+        },
+        ..Default::default()
+    };
+    assert_eq!(portal_url(&state), None);
+    assert!(!wifi_status_label(&state.wifi, true).contains("sign-in"));
+
+    state.wifi = WifiState::Connected {
+        ssid: "cafe".to_string(),
+        portal: PortalState::Captive {
+            url: "http://portal.cafe.test/login".to_string(),
+        },
+        signal: 60,
+    };
+    assert_eq!(portal_url(&state), Some("http://portal.cafe.test/login"));
+    assert_eq!(
+        wifi_status_label(&state.wifi, true),
+        "Wi-Fi: connected to cafe ▂▄▆ (60%), sign-in required"
+    );
+
+    state.wifi = WifiState::Disconnected;
+    assert_eq!(portal_url(&state), None);
 }
 
 #[test]

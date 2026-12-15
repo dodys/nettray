@@ -2,6 +2,28 @@
 use nettray_core::config::Config;
 
 #[test]
+fn portal_detection_defaults_to_the_mozilla_check() {
+    let config: Config = toml::from_str("").unwrap();
+    assert!(config.portal.enabled);
+    assert_eq!(
+        config.portal.check_url,
+        "http://firefox-portal-detection.com/generate_204"
+    );
+    assert_eq!(config.portal.expected_status, 204);
+}
+
+#[test]
+fn portal_detection_can_be_configured_or_disabled() {
+    let config: Config = toml::from_str(
+        "[portal]\nenabled = false\ncheck_url = \"http://example.test/ok\"\nexpected_status = 200\n",
+    )
+    .unwrap();
+    assert!(!config.portal.enabled);
+    assert_eq!(config.portal.check_url, "http://example.test/ok");
+    assert_eq!(config.portal.expected_status, 200);
+}
+
+#[test]
 fn empty_configuration_uses_safe_defaults() {
     let config: Config = toml::from_str("").unwrap();
     assert!(config.prefer_wired.enabled);
