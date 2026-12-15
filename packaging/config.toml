@@ -12,6 +12,15 @@ enabled = true
 # interfaces; nonempty lists may intentionally include virtual interfaces.
 interfaces = []
 
+[portal]
+# Captive portal detection on Wi-Fi: after connecting, the daemon fetches
+# check_url through the Wi-Fi interface. expected_status means the network
+# is open; anything else means a sign-in page is in the way. The URL must
+# be plain http, since a portal cannot intercept https.
+enabled = true
+check_url = "http://firefox-portal-detection.com/generate_204"
+expected_status = 204
+
 [wireguard]
 config_dir = "/etc/wireguard"
 
