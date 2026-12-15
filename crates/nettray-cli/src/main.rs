@@ -631,6 +631,9 @@ fn render_state(result: &serde_json::Value) -> String {
         &state.wifi,
         state.wifi_powered,
     )];
+    if let Some(url) = nettray_core::view::portal_url(&state) {
+        lines.push(format!("Sign in at: {url}"));
+    }
 
     if state.wired.interfaces.is_empty() {
         lines.push("Wired: no tracked interfaces".to_string());
@@ -674,12 +677,22 @@ fn render_wifi_status(result: &serde_json::Value) -> String {
         return fallback_json(result);
     };
     match &status.state {
-        nettray_core::types::WifiState::Connected { ssid, signal, .. } => {
+        nettray_core::types::WifiState::Connected {
+            ssid,
+            signal,
+            portal,
+        } => {
             let bars = nettray_core::view::signal_bars(*signal);
-            if bars.is_empty() {
+            let line = if bars.is_empty() {
                 format!("Connected to {ssid} ({signal}%)")
             } else {
                 format!("Connected to {ssid} {bars} ({signal}%)")
+            };
+            match portal {
+                nettray_core::types::PortalState::Captive { url } => {
+                    format!("{line}\nCaptive portal, sign in at: {url}")
+                }
+                nettray_core::types::PortalState::None => line,
             }
         }
         nettray_core::types::WifiState::Scanning => "Scanning…".to_string(),
@@ -942,6 +955,40 @@ mod tests {
         };
         let result = serde_json::to_value(&disconnected).expect("serialize status");
         assert_eq!(render_wifi_status(&result), "Not connected");
+    }
+
+    #[test]
+    fn a_captive_portal_prints_its_sign_in_page() {
+        let wifi = nettray_core::types::WifiState::Connected {
+            ssid: "cafe".to_string(),
+            portal: nettray_core::types::PortalState::Captive {
+                url: "http://portal.test/login".to_string(),
+            },
+            signal: 60,
+        };
+        let status = nettray_core::types::WifiStatus {
+            state: wifi.clone(),
+            networks: Vec::new(),
+            powered: true,
+        };
+        let result = serde_json::to_value(&status).expect("serialize status");
+        assert_eq!(
+            render_wifi_status(&result),
+            "Connected to cafe ▂▄▆ (60%)\nCaptive portal, sign in at: http://portal.test/login"
+        );
+
+        let snapshot = nettray_core::state::StateSnapshot {
+            revision: 1,
+            state: nettray_core::types::NettrayState {
+                wifi,
+                ..Default::default()
+            },
+        };
+        let result = serde_json::to_value(&snapshot).expect("serialize snapshot");
+        assert!(render_state(&result).starts_with(
+            "Wi-Fi: connected to cafe ▂▄▆ (60%), sign-in required\n\
+             Sign in at: http://portal.test/login\n"
+        ));
     }
 
     #[test]
