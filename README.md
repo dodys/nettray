@@ -97,9 +97,10 @@ interactive prompts hide input, and `--passphrase-stdin` /
 ## Tray
 
 A fixed menu (stable item order — some SNI hosts mis-render structural menu
-updates): a `Wi-Fi networks` submenu (scan + results with signal bars), a
-connect/disconnect Wi-Fi lever, a wired lever, per-profile VPN levers, an
-airplane mode lever, and quit. The icon follows pure connectivity (wired >
+updates): a `Wi-Fi networks` submenu (scan, then the networks with signal
+bars: click one to connect, click the connected one, marked ✓, to
+disconnect), a wired lever, per-profile VPN levers, an airplane mode lever,
+and quit. The icon follows pure connectivity (wired >
 wireless, with the signal level as lit arcs > offline), adds a lock while a
 VPN is up, and shows airplane mode as an overlay. The icons are drawn in
 code and published as an icon theme, so no system icon theme dependency.
