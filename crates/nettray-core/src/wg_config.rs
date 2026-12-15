@@ -19,7 +19,8 @@ pub struct WgPeer {
 /// `PersistentKeepalive`. Unknown keys are ignored, so profiles written for
 /// wg-quick keep parsing.
 ///
-/// `DNS` is parsed but never applied: nettray does not manage DNS.
+/// `DNS` entries are applied by the daemon's WireGuard backend through
+/// systemd-resolved, as wg-quick does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WgProfile {
     pub name: String,
