@@ -143,7 +143,6 @@ and publish it; the response carries the refreshed status:
 | `airplane.off`    | —                                                     | `{ "result": "ok" }`    | Restores only devices from the persisted snapshot |
 | `airplane.toggle` | —                                                     | `{ "result": "ok" }`    | |
 | `airplane.status` | —                                                     | `AirplaneModeState`     | nettray's requested airplane mode, not raw rfkill state |
-| `portal.open`     | `{ "url": "…" }`                                      | `{ "result": "ok" }`    | **Reserved — not implemented yet**: planned to open the captured portal URL via `xdg-open`, only valid when the Wi-Fi portal state is `Captive`; currently returns `method_not_found` |
 
 ## State model
 
@@ -177,7 +176,10 @@ Enum serialization notes (serde externally tagged):
 
 - `wifi`: `"Disconnected"`, `"Scanning"`, `"Connecting"`,
   `{ "Connected": { "ssid", "portal", "signal" } }`; `portal` is
-  `"None"` or `{ "Captive": { "url": "…" } }` (captive is reserved).
+  `"None"` or `{ "Captive": { "url": "…" } }`. The daemon finds portals
+  itself (the `[portal]` check after each Wi-Fi connection); `url` is the
+  sign-in page, an http(s) URL of at most 2048 characters. Opening it is
+  up to the client; there is no IPC method for it.
 - `security`: `"Open"`, `"Wep"`, `"Psk"`, `"8021x"`.
 - `vpns`: `{ "Down": { "profile", "kind" } }` / `{ "Up": { "profile", "kind" } }`
   with `kind` `"WireGuard"` or `"OpenVPN"`. A profile is identified by

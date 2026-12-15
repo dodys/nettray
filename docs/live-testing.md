@@ -168,6 +168,23 @@ Prerequisite: a wg-quick profile at `/etc/wireguard/<name>.conf` (or set
    config), Wi-Fi stays connected through all of the above.
 7. Every transition shows up as a `state_changed` event, and the tray follows.
 
+## Captive portal
+
+1. Connect to a network without a portal: `nettray state` shows no
+   "sign-in required" and the tray's `Open portal…` is disabled.
+2. Fake a portal: set `[portal] expected_status = 200` (point
+   `NETTRAY_CONFIG` at such a config) and restart the daemon. Within a few
+   seconds of connecting the daemon logs `captive portal on <ssid>: sign in
+   at http://firefox-portal-detection.com/generate_204`, `state` says
+   `sign-in required` with a `Sign in at:` line, `wifi status` prints the
+   page, and the tray's `Open portal…` opens it in the browser.
+3. Still faked, run `wifi scan`: the portal stays. Disconnect: it goes.
+4. A real portal (hotel, café, train): the sign-in page shown is the one the
+   portal redirects to. After signing in, the portal clears within about
+   10s.
+5. With `[portal] enabled = false` the daemon logs `captive portal detection
+   is turned off` and sends no check requests.
+
 ## OpenVPN
 
 Prerequisites:

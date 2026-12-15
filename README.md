@@ -35,13 +35,13 @@ CLI  ─┘                             rfkill / wireguard / openvpn
   (debounced); when the wired link disappears, Wi-Fi autoconnects again.
 - **VPN** — WireGuard (wg-quick profiles) and OpenVPN (management-socket
   control) profiles as tray levers and CLI verbs.
+- **Captive portals** — after a Wi-Fi connection the daemon checks for a
+  sign-in page (an HTTP request through the Wi-Fi interface); the tray
+  opens it, the CLI prints it.
 - **Airplane mode** — WLAN-only rfkill soft-blocks with per-device
   snapshots, persistence, and daemon-start restore.
 - **State events** — revisioned snapshots; clients subscribe and always
   render the daemon's current truth.
-
-Not implemented: captive portal detection (the current stable iwd D-Bus API
-does not expose portal state or a portal URL).
 
 ## What nettray does *not* do
 
@@ -99,8 +99,9 @@ interactive prompts hide input, and `--passphrase-stdin` /
 A fixed menu (stable item order — some SNI hosts mis-render structural menu
 updates): a `Wi-Fi networks` submenu (scan, then the networks with signal
 bars: click one to connect, click the connected one, marked ✓, to
-disconnect), a wired lever, per-profile VPN levers, an airplane mode lever,
-and quit. The icon follows pure connectivity (wired >
+disconnect), `Open portal…` (enabled while the Wi-Fi network has a captive
+portal; opens its sign-in page with `xdg-open`), a wired lever, per-profile
+VPN levers, an airplane mode lever, and quit. The icon follows pure connectivity (wired >
 wireless, with the signal level as lit arcs > offline), adds a lock while a
 VPN is up, and shows airplane mode as an overlay. The icons are drawn in
 code and published as an icon theme, so no system icon theme dependency.
@@ -116,6 +117,11 @@ enabled = true
 
 [wired]
 interfaces = []        # optional exact allowlist
+
+[portal]
+enabled = true
+check_url = "http://firefox-portal-detection.com/generate_204"
+expected_status = 204
 
 [wireguard]
 config_dir = "/etc/nettray/wireguard"

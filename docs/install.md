@@ -10,9 +10,10 @@
 - **Wired:** `systemd-networkd` running (nettray reads link state from
   `org.freedesktop.network1` and flips `IFF_UP` via rtnetlink)
 - **DNS:** `systemd-resolved` is assumed; nettray never touches
-  `resolv.conf`
+  `resolv.conf`. The captive portal check resolves its host through it.
 - **Tray:** a desktop with a StatusNotifierItem host (KDE Plasma, GNOME +
   AppIndicator extension, ironbar's tray module, …)
+- **Captive portals:** the tray opens sign-in pages with `xdg-open`
 - **VPN:** OpenVPN profiles additionally need the `openvpn` binary;
   WireGuard needs only the kernel module
 - **Wi-Fi addressing:** iwd handles L2 only (scan/auth/associate) — by
@@ -126,6 +127,15 @@ enabled = true
 # Optional exact allowlist. Empty auto-detects physical wired interfaces;
 # nonempty lists may intentionally include virtual ones.
 interfaces = []
+
+[portal]
+# After a Wi-Fi connection, fetch check_url through the Wi-Fi interface:
+# expected_status means no captive portal, anything else means one. The
+# default asks Mozilla's server, as Firefox does; set enabled = false to
+# send nothing, or point check_url at your own plain-http server.
+enabled = true
+check_url = "http://firefox-portal-detection.com/generate_204"
+expected_status = 204
 
 [wireguard]
 config_dir = "/etc/wireguard"
