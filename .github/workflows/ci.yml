@@ -6,6 +6,10 @@ on:
     branches: [main]
   pull_request:
 
+# The workflow only builds and tests, so its token can only read.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
