@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Maintainer: Eduardo Barretto <edusbarretto@gmail.com>
 pkgname=nettray
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Network status system tray (Wi-Fi, wired, VPN, airplane mode) with daemon, tray and CLI'
 url='https://github.com/dodys/nettray'
