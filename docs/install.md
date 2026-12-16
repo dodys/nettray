@@ -11,6 +11,9 @@
   `org.freedesktop.network1` and flips `IFF_UP` via rtnetlink)
 - **DNS:** `systemd-resolved` is assumed; nettray never touches
   `resolv.conf`. The captive portal check resolves its host through it.
+- **CA certificates:** a network's captive portal API is asked over HTTPS,
+  trusting the system's CA store (`ca-certificates`, present on any normal
+  Arch install). Without it, only the HTTP check runs.
 - **Tray:** a desktop with a StatusNotifierItem host (KDE Plasma, GNOME +
   AppIndicator extension, ironbar's tray module, …)
 - **Captive portals:** the tray opens sign-in pages with `xdg-open`
@@ -129,10 +132,12 @@ enabled = true
 interfaces = []
 
 [portal]
-# After a Wi-Fi connection, fetch check_url through the Wi-Fi interface:
-# expected_status means no captive portal, anything else means one. The
-# default asks Mozilla's server, as Firefox does; set enabled = false to
-# send nothing, or point check_url at your own plain-http server.
+# After a Wi-Fi connection, ask the captive portal API the network
+# announces (RFC 8910/8908), if any. Otherwise, or if the API fails, fetch
+# check_url through the Wi-Fi interface: expected_status means no captive
+# portal, anything else means one. The default asks Mozilla's server, as
+# Firefox does; set enabled = false to send nothing, or point check_url at
+# your own plain-http server.
 enabled = true
 check_url = "http://firefox-portal-detection.com/generate_204"
 expected_status = 204

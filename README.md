@@ -35,9 +35,10 @@ CLI  ─┘                             rfkill / wireguard / openvpn
   (debounced); when the wired link disappears, Wi-Fi autoconnects again.
 - **VPN** — WireGuard (wg-quick profiles) and OpenVPN (management-socket
   control) profiles as tray levers and CLI verbs.
-- **Captive portals** — after a Wi-Fi connection the daemon checks for a
-  sign-in page (an HTTP request through the Wi-Fi interface); the tray
-  opens it, the CLI prints it.
+- **Captive portals** — after a Wi-Fi connection the daemon asks the
+  network's captive portal API when the network announces one (RFC 8908,
+  over HTTPS), and otherwise checks for a sign-in page (an HTTP request
+  through the Wi-Fi interface); the tray opens the page, the CLI prints it.
 - **Airplane mode** — WLAN-only rfkill soft-blocks with per-device
   snapshots, persistence, and daemon-start restore.
 - **State events** — revisioned snapshots; clients subscribe and always

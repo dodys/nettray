@@ -34,7 +34,9 @@ most:
 - **Secrets.** Wi-Fi passphrases and VPN credentials must never be
   written to disk, logged, or passed on a command line.
 - **Captive portals.** A network must not be able to make the tray open
-  anything but an http or https page, or pass it to a shell.
+  anything but an http or https page, or pass it to a shell. The daemon
+  must not accept a captive portal API answer over a connection whose
+  certificate does not match the announced host.
 
 Out of scope: members of the socket's group controlling the network (that
 is the intended access), and problems in iwd, systemd-networkd,

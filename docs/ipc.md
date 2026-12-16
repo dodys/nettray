@@ -177,9 +177,10 @@ Enum serialization notes (serde externally tagged):
 - `wifi`: `"Disconnected"`, `"Scanning"`, `"Connecting"`,
   `{ "Connected": { "ssid", "portal", "signal" } }`; `portal` is
   `"None"` or `{ "Captive": { "url": "…" } }`. The daemon finds portals
-  itself (the `[portal]` check after each Wi-Fi connection); `url` is the
-  sign-in page, an http(s) URL of at most 2048 characters. Opening it is
-  up to the client; there is no IPC method for it.
+  itself (the network's captive portal API, or the `[portal]` check, after
+  each Wi-Fi connection); `url` is the sign-in page, an http(s) URL of at
+  most 2048 characters. Opening it is up to the client; there is no IPC
+  method for it.
 - `security`: `"Open"`, `"Wep"`, `"Psk"`, `"8021x"`.
 - `vpns`: `{ "Down": { "profile", "kind" } }` / `{ "Up": { "profile", "kind" } }`
   with `kind` `"WireGuard"` or `"OpenVPN"`. A profile is identified by

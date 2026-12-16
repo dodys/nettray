@@ -182,7 +182,14 @@ Prerequisite: a wg-quick profile at `/etc/wireguard/<name>.conf` (or set
 4. A real portal (hotel, café, train): the sign-in page shown is the one the
    portal redirects to. After signing in, the portal clears within about
    10s.
-5. With `[portal] enabled = false` the daemon logs `captive portal detection
+5. A network that announces a captive portal API (`networkctl status
+   <wifi>` shows `Captive Portal:`): with `RUST_LOG=debug`, the daemon logs
+   `captive portal API <uri>: ApiAnswer { … }` and the verdict follows the
+   answer, with the sign-in page from its `user-portal-url`. If the API
+   cannot be asked, it logs why and `using the HTTP check`. A network that
+   announces `urn:ietf:params:capport:unrestricted` logs `announces it has
+   no captive portal` and gets no HTTP check.
+6. With `[portal] enabled = false` the daemon logs `captive portal detection
    is turned off` and sends no check requests.
 
 ## OpenVPN
