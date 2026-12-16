@@ -153,15 +153,19 @@ impl TrayState {
     }
 
     /// Opens the sign-in page of the Wi-Fi network's captive portal;
-    /// disabled while there is none.
+    /// hidden while there is none (see `build_menu` on hiding).
     fn portal_item(&self) -> MenuItem<Self> {
         let state = self.state();
         let url = view::portal_url(&state).filter(|_| self.daemon_connected);
-        self.action_item(
+        let mut item = self.action_item(
             "Open portal…",
             url.is_some(),
             Action::OpenPortal(url.unwrap_or_default().to_string()),
-        )
+        );
+        if let MenuItem::Standard(standard) = &mut item {
+            standard.visible = url.is_some();
+        }
+        item
     }
 
     fn airplane_lever(&self) -> MenuItem<Self> {
@@ -198,6 +202,8 @@ impl TrayState {
         SubMenu {
             label: "VPN".to_string(),
             enabled: self.daemon_connected && !items.is_empty(),
+            // Hidden without profiles (see `build_menu` on hiding).
+            visible: !items.is_empty(),
             submenu: items,
             ..Default::default()
         }
@@ -205,9 +211,17 @@ impl TrayState {
     }
 
     /// The menu has a fixed structure: the same items always exist in the
-    /// same order, only enabled/disabled and labels change. Some SNI hosts
-    /// (ironbar among them) mis-apply structural menu updates, so nothing is
-    /// ever added or removed, and no separators are used.
+    /// same order, only enabled/disabled, visibility and labels change. Some
+    /// SNI hosts (ironbar among them) mis-apply structural menu updates, so
+    /// nothing is ever added or removed, and no separators are used.
+    ///
+    /// Two items are hidden rather than disabled when they have nothing to
+    /// offer: `Open portal…` without a portal and `VPN` without profiles.
+    /// Hosts do not all draw disabled items differently (ironbar with some
+    /// styles does not), and hiding is a property change, not a structural
+    /// one: ksni sends `ItemsPropertiesUpdated`, and the item keeps its
+    /// place. Everything else stays visible and is only disabled, so the
+    /// menu does not empty out while the daemon is unreachable.
     fn build_menu(&self) -> Vec<MenuItem<Self>> {
         vec![
             self.wifi_submenu(),
@@ -622,11 +636,14 @@ mod tests {
         ));
     }
 
-    fn portal_enabled(tray: &TrayState) -> bool {
+    /// The portal item's (enabled, visible) flags.
+    fn portal_flags(tray: &TrayState) -> (bool, bool) {
         tray.build_menu()
             .into_iter()
             .find_map(|item| match item {
-                MenuItem::Standard(item) if item.label == "Open portal…" => Some(item.enabled),
+                MenuItem::Standard(item) if item.label == "Open portal…" => {
+                    Some((item.enabled, item.visible))
+                }
                 _ => None,
             })
             .expect("the portal item is always in the menu")
@@ -640,7 +657,11 @@ mod tests {
             portal: PortalState::None,
             signal: 60,
         };
-        assert!(!portal_enabled(&tray), "disabled without a portal");
+        assert_eq!(
+            portal_flags(&tray),
+            (false, false),
+            "disabled and hidden without a portal"
+        );
 
         tray.snapshot.as_mut().unwrap().state.wifi = WifiState::Connected {
             ssid: "cafe".to_string(),
@@ -649,7 +670,7 @@ mod tests {
             },
             signal: 60,
         };
-        assert!(portal_enabled(&tray));
+        assert_eq!(portal_flags(&tray), (true, true));
         let mut target = test_tray(Vec::new(), None, true).0;
         click(tray.build_menu(), "Open portal…", &mut target);
         assert!(matches!(
@@ -658,9 +679,10 @@ mod tests {
         ));
 
         tray.daemon_connected = false;
-        assert!(
-            !portal_enabled(&tray),
-            "disabled while the daemon is unreachable"
+        assert_eq!(
+            portal_flags(&tray),
+            (false, false),
+            "disabled and hidden while the daemon is unreachable"
         );
     }
 
@@ -765,6 +787,14 @@ mod tests {
 
         let vpn_labels = labels(&vpn_submenu(tray.build_menu()));
         assert_eq!(vpn_labels, ["home: On  ──●", "office: Off ○──"]);
+        assert!(
+            tray.build_menu().into_iter().any(|item| matches!(
+                item,
+                MenuItem::SubMenu(submenu)
+                    if submenu.label == "VPN" && submenu.visible && submenu.enabled
+            )),
+            "with profiles the submenu is shown and enabled"
+        );
     }
 
     #[test]
@@ -853,6 +883,7 @@ mod tests {
             })
             .expect("vpn submenu is always present for a stable structure");
         assert!(!submenu.enabled, "no profiles: nothing to toggle");
+        assert!(!submenu.visible, "no profiles: nothing to show");
         assert!(submenu.submenu.is_empty());
     }
 
