@@ -26,6 +26,30 @@ pub struct WifiNetwork {
     pub connected: bool,
 }
 
+/// The security of a saved network. iwd saves no WEP networks, and saves
+/// Hotspot 2.0 networks from provisioning files.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KnownWifiSecurity {
+    Open,
+    Psk,
+    #[serde(rename = "8021x")]
+    Wpa8021x,
+    Hotspot,
+}
+
+/// A network iwd has saved: it connects to it without asking again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KnownWifiNetwork {
+    /// The SSID, or a Hotspot 2.0 network's name from its provisioning file.
+    pub name: String,
+    pub security: KnownWifiSecurity,
+    pub hidden: bool,
+    /// Whether iwd may join it on its own when it is in range.
+    pub autoconnect: bool,
+    /// When it was last connected (ISO 8601); `None` if never.
+    pub last_connected: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WifiStatus {
     pub state: WifiState,

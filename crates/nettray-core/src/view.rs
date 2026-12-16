@@ -260,6 +260,28 @@ pub fn sorted_networks(networks: &[WifiNetwork]) -> Vec<WifiNetwork> {
     sorted
 }
 
+/// Saved networks sorted by name, then security, as iwd's `known-networks`
+/// names them.
+pub fn sorted_known_networks(networks: &[KnownWifiNetwork]) -> Vec<KnownWifiNetwork> {
+    let mut sorted = networks.to_vec();
+    sorted.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then(left.security.cmp(&right.security))
+    });
+    sorted
+}
+
+/// Security of a saved network, in iwd's words.
+pub fn known_security_label(security: KnownWifiSecurity) -> &'static str {
+    match security {
+        KnownWifiSecurity::Open => "open",
+        KnownWifiSecurity::Psk => "psk",
+        KnownWifiSecurity::Wpa8021x => "8021x",
+        KnownWifiSecurity::Hotspot => "hotspot",
+    }
+}
+
 /// Human-readable security description for a scan line.
 pub fn security_label(security: &WifiSecurity) -> &'static str {
     match security {

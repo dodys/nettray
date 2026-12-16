@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, PortalState, VpnKind, VpnState, WifiNetwork, WifiSecurity,
-    WifiState, WiredInterface, WiredState,
+    AirplaneModeState, KnownWifiNetwork, KnownWifiSecurity, NettrayState, PortalState, VpnKind,
+    VpnState, WifiNetwork, WifiSecurity, WifiState, WiredInterface, WiredState,
 };
 use nettray_core::view::{
-    Glyph, glyph, icon_name, lever_label, network_label, overlay_glyph, overlay_icon_name,
-    portal_url, security_label, signal_bars, sorted_networks, vpn_name, wifi_status_label,
-    wired_online,
+    Glyph, glyph, icon_name, known_security_label, lever_label, network_label, overlay_glyph,
+    overlay_icon_name, portal_url, security_label, signal_bars, sorted_known_networks,
+    sorted_networks, vpn_name, wifi_status_label, wired_online,
 };
 
 fn network(ssid: &str, signal: u8, connected: bool) -> WifiNetwork {
@@ -325,4 +325,56 @@ fn vpn_names_show_the_kind_only_when_a_name_is_shared() {
     assert_eq!(vpn_name(&vpns, &vpns[0]), "office (WireGuard)");
     assert_eq!(vpn_name(&vpns, &vpns[1]), "office (OpenVPN)");
     assert_eq!(vpn_name(&vpns, &vpns[2]), "home");
+}
+
+fn known(name: &str, security: KnownWifiSecurity) -> KnownWifiNetwork {
+    KnownWifiNetwork {
+        name: name.to_string(),
+        security,
+        hidden: false,
+        autoconnect: true,
+        last_connected: None,
+    }
+}
+
+#[test]
+fn known_networks_sort_by_name_then_security() {
+    let sorted = sorted_known_networks(&[
+        known("work", KnownWifiSecurity::Wpa8021x),
+        known("guest", KnownWifiSecurity::Psk),
+        known("guest", KnownWifiSecurity::Open),
+    ]);
+    let order: Vec<_> = sorted
+        .iter()
+        .map(|network| {
+            (
+                network.name.as_str(),
+                known_security_label(network.security),
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [("guest", "open"), ("guest", "psk"), ("work", "8021x")]
+    );
+}
+
+#[test]
+fn known_networks_serialize_like_scan_results() {
+    let mut network = known("cafe", KnownWifiSecurity::Wpa8021x);
+    network.last_connected = Some("2026-12-16T10:00:00Z".to_string());
+    assert_eq!(
+        serde_json::to_value(&network).unwrap(),
+        serde_json::json!({
+            "name": "cafe",
+            "security": "8021x",
+            "hidden": false,
+            "autoconnect": true,
+            "last_connected": "2026-12-16T10:00:00Z",
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<KnownWifiSecurity>(serde_json::json!("Hotspot")).unwrap(),
+        KnownWifiSecurity::Hotspot
+    );
 }
