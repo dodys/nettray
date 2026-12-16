@@ -156,6 +156,48 @@ enum WifiAction {
         #[arg(value_enum)]
         state: PowerState,
     },
+    /// List the saved Wi-Fi networks, in range or not
+    Known,
+    /// Forget a saved Wi-Fi network
+    ///
+    /// Its passphrase and settings are deleted, and it is disconnected if
+    /// connected.
+    Forget {
+        ssid: String,
+        /// Which one, when the name is saved with more than one security
+        #[arg(long, value_enum)]
+        security: Option<SecurityArg>,
+    },
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum SecurityArg {
+    Open,
+    Psk,
+    #[value(name = "8021x")]
+    Wpa8021x,
+    Hotspot,
+}
+
+impl From<SecurityArg> for nettray_core::types::KnownWifiSecurity {
+    fn from(security: SecurityArg) -> Self {
+        match security {
+            SecurityArg::Open => Self::Open,
+            SecurityArg::Psk => Self::Psk,
+            SecurityArg::Wpa8021x => Self::Wpa8021x,
+            SecurityArg::Hotspot => Self::Hotspot,
+        }
+    }
+}
+
+/// `wifi.forget` parameters: the SSID, plus its security if given.
+fn forget_params(ssid: &str, security: Option<SecurityArg>) -> serde_json::Value {
+    let mut params = serde_json::json!({ "ssid": ssid });
+    if let Some(security) = security {
+        params["security"] =
+            serde_json::json!(nettray_core::types::KnownWifiSecurity::from(security));
+    }
+    params
 }
 
 #[derive(Subcommand)]
@@ -392,6 +434,24 @@ async fn main() -> ExitCode {
                     DEFAULT_TIMEOUT,
                     json,
                     move |_| format!("Wi-Fi radio {label}"),
+                )
+                .await
+            }
+            WifiAction::Known => {
+                request_fmt(
+                    Request::new("wifi.known", serde_json::Value::Null),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    render_known_networks,
+                )
+                .await
+            }
+            WifiAction::Forget { ssid, security } => {
+                request_fmt(
+                    Request::new("wifi.forget", forget_params(&ssid, security)),
+                    DEFAULT_TIMEOUT,
+                    json,
+                    move |_| format!("Forgot {ssid}"),
                 )
                 .await
             }
@@ -729,6 +789,37 @@ fn render_wifi_scan(result: &serde_json::Value) -> String {
         .join("\n")
 }
 
+/// `name  (security[, hidden][, no autoconnect])  last connected <time>`,
+/// one line per saved network, in iwd's terms.
+fn render_known_networks(result: &serde_json::Value) -> String {
+    let Ok(networks) =
+        serde_json::from_value::<Vec<nettray_core::types::KnownWifiNetwork>>(result.clone())
+    else {
+        return fallback_json(result);
+    };
+    if networks.is_empty() {
+        return "No saved networks".to_string();
+    }
+    nettray_core::view::sorted_known_networks(&networks)
+        .iter()
+        .map(|network| {
+            let mut details = vec![nettray_core::view::known_security_label(network.security)];
+            if network.hidden {
+                details.push("hidden");
+            }
+            if !network.autoconnect {
+                details.push("no autoconnect");
+            }
+            let last = match &network.last_connected {
+                Some(time) => format!("last connected {time}"),
+                None => "never connected".to_string(),
+            };
+            format!("{}  ({})  {last}", network.name, details.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn render_wired_state(result: &serde_json::Value) -> String {
     let Ok(wired) = serde_json::from_value::<nettray_core::types::WiredState>(result.clone())
     else {
@@ -921,6 +1012,42 @@ mod tests {
         };
         let result = serde_json::to_value(&status).expect("serialize status");
         assert_eq!(render_wifi_scan(&result), "No networks found");
+    }
+
+    #[test]
+    fn saved_networks_render_one_line_each() {
+        let result = serde_json::json!([
+            {"name": "work", "security": "8021x", "hidden": true, "autoconnect": false,
+             "last_connected": null},
+            {"name": "home", "security": "Psk", "hidden": false, "autoconnect": true,
+             "last_connected": "2026-12-16T10:00:00Z"},
+        ]);
+        assert_eq!(
+            render_known_networks(&result),
+            "home  (psk)  last connected 2026-12-16T10:00:00Z\n\
+             work  (8021x, hidden, no autoconnect)  never connected"
+        );
+        assert_eq!(
+            render_known_networks(&serde_json::json!([])),
+            "No saved networks"
+        );
+    }
+
+    #[test]
+    fn forget_sends_the_security_only_when_given() {
+        assert_eq!(
+            forget_params("guest", None),
+            serde_json::json!({"ssid": "guest"})
+        );
+        assert_eq!(
+            forget_params("guest", Some(SecurityArg::Wpa8021x)),
+            serde_json::json!({"ssid": "guest", "security": "8021x"})
+        );
+        assert!(matches!(
+            parse(&["wifi", "forget", "guest", "--security", "8021x"]),
+            Ok(Mode::Command { .. })
+        ));
+        assert!(parse(&["wifi", "forget", "guest", "--security", "wep"]).is_err());
     }
 
     fn home_network_json(ssid: &str, signal: u8) -> nettray_core::types::WifiNetwork {
