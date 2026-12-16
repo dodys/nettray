@@ -17,7 +17,7 @@ optdepends=(
 )
 backup=('etc/nettray/config.toml')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-sha256sums=('d09082701ce1841bc42b568591ad9cd753c10b07f864ad176e545658a1c64cf5')
+sha256sums=('1a6731cd61af3ec701f23c978f8343a77985f33c3acd461986994f8a91a2d475')
 options=(!lto)
 
 # Where the daemon and tray live; nettray --daemon/--tray and the systemd
