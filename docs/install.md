@@ -73,6 +73,12 @@ can control networking.
 - Otherwise add the user to it, or override the ownership/mode in a
   systemd drop-in (`systemctl edit nettray-daemon`).
 
+The unit also sandboxes the daemon (and openvpn, which runs as its
+child): it keeps only the capabilities it needs, sees `/home` as empty,
+and can write only under `/run/nettray` and `/var/lib/nettray`. A config
+named by `NETTRAY_CONFIG` must therefore live outside `/home`.
+`systemd-analyze security nettray-daemon` shows the result.
+
 ## Wi-Fi addressing (required)
 
 iwd does L2 only by default — **someone must run DHCPv4 for wlan**. The
@@ -162,7 +168,10 @@ config_dir = "/etc/openvpn/client"
   Auth-user-pass profiles: `nettray vpn up <name> --auth-stdin` prompts for
   username (echoed) and password (hidden) and answers the daemon's
   management-socket handshake. Credentials live in daemon memory for that
-  attempt only.
+  attempt only. Under the unit's sandbox a profile's `user`/`group` options
+  work, but `chroot` does not, and openvpn cannot write files (`log`,
+  `status`, …) outside `/run/nettray`; its output is already kept in a
+  `.log` file per profile under `/run/nettray/openvpn/`.
 - **Same name for both kinds:** a WireGuard and an OpenVPN profile may share
   a name. Both are listed, labelled with their kind, and the CLI needs
   `--kind wireguard` or `--kind openvpn` to tell them apart.
