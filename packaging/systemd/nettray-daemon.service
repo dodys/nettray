@@ -14,8 +14,47 @@ User=root
 Group=@GROUP@
 RuntimeDirectory=nettray
 RuntimeDirectoryMode=0750
+# Airplane mode is remembered in /var/lib/nettray/state.json.
+StateDirectory=nettray
+StateDirectoryMode=0700
 Restart=on-failure
 RestartSec=2
+
+# Sandboxing. The daemon talks to iwd, networkd and resolved over D-Bus as
+# root, changes links and WireGuard interfaces over netlink, and writes
+# /dev/rfkill for airplane mode. CAP_DAC_READ_SEARCH lets it read VPN
+# profiles it does not own (Arch's /etc/openvpn/client is openvpn:network,
+# 0750); it grants no writing. openvpn runs as its child and gets the same
+# sandbox: it needs /dev/net/tun, CAP_SETUID/CAP_SETGID for a profile's
+# user/group options (chroot is not available), and CAP_KILL lets the
+# daemon stop an openvpn that has dropped to another user. Files a profile
+# references are read where they are; an openvpn profile cannot write
+# outside /run/nettray (no log or status files elsewhere). Check
+# `systemd-analyze security nettray-daemon` after changing any of this.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_KILL CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/rfkill rw
+DeviceAllow=/dev/net/tun rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
 
 # The daemon listens on /run/nettray/nettray.sock (0660, root and the group
 # above). The socket permissions are the only authentication boundary: add
