@@ -28,7 +28,8 @@ CLI  ─┘                             rfkill / wireguard / openvpn
 ## Features
 
 - **Wi-Fi** — scan, connect (secure prompts, no secrets on the command
-  line), autoconnect, radio power, live state and signal strength.
+  line), autoconnect, radio power, live state and signal strength; list
+  and forget saved networks from the CLI.
 - **Wired** — per-interface state from networkd, targeted `IFF_UP` toggling
   via rtnetlink; physical interfaces only unless explicitly configured.
 - **Prefer wired** — when a wired link stays routable, Wi-Fi disconnects
@@ -85,6 +86,13 @@ Airplane mode: off
 $ nettray wifi scan
 ▂▄▆█ best  (psk, known)  90%
 ▂▄▄  guest  (open)        40%
+
+$ nettray wifi known
+best  (psk)  last connected 2026-12-16T10:00:00Z
+guest  (open)  never connected
+
+$ nettray wifi forget guest
+Forgot guest
 
 $ nettray vpn up office
 VPN office up

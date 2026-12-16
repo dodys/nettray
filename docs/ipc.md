@@ -134,6 +134,8 @@ and publish it; the response carries the refreshed status:
 | `wifi.disconnect` | —                                                     | `WifiStatus`            | Also disables iwd autoconnect for the device; no-op while radio off |
 | `wifi.autoconnect`| —                                                     | `WifiStatus`            | Powers the radio on if needed, scans, joins the strongest known network; idempotent while connected; `no known networks in range` error otherwise |
 | `wifi.power`      | `{ "enabled": true \| false }`                        | `WifiStatus`            | iwd radio power; idempotent; off reports `powered: false`, empty networks |
+| `wifi.known`      | —                                                     | `Vec<KnownWifiNetwork>` | Every network iwd has saved, in range or not, sorted by name, then security |
+| `wifi.forget`     | `{ "ssid": "…", "security": "Open" \| "Psk" \| "8021x" \| "Hotspot" }` (`security` optional) | `WifiStatus` | iwd `KnownNetwork.Forget()`: deletes the saved network and its passphrase, and disconnects it if connected. A name saved with more than one security type without `security`, an unknown name, or an unknown `security` → `invalid_params` |
 | `wired.status`    | —                                                     | `WiredState`            | Tracked physical interfaces only |
 | `wired.toggle`    | `{ "interface": "eth0", "enabled": true \| false }`   | `{ "result": "ok" }`    | Missing `interface`, or missing or non-boolean `enabled` → `invalid_params`; unknown/non-wired target → operation error |
 | `vpn.status`      | —                                                     | `Vec<VpnState>`         | All profiles across backends, sorted by profile name, then kind. A WireGuard and an OpenVPN profile may share a name; both are listed |
@@ -186,6 +188,11 @@ Enum serialization notes (serde externally tagged):
   with `kind` `"WireGuard"` or `"OpenVPN"`. A profile is identified by
   kind and name together.
 - `airplane`: `"Off"` / `{ "On": { "was_blocked_before": bool } }`.
+- `KnownWifiNetwork` (`wifi.known`): `{ "name", "security", "hidden",
+  "autoconnect", "last_connected" }`. `name` is the SSID, or a Hotspot 2.0
+  network's name from its provisioning file; `security` is `"Open"`,
+  `"Psk"`, `"8021x"` or `"Hotspot"`; `last_connected` is iwd's ISO 8601
+  time, or `null` if never connected.
 
 ## Versioning
 

@@ -65,10 +65,16 @@ AppIndicator).
    connected one (`✓`) disconnects.
 4. Scanning from the submenu works while disconnected.
 5. `wifi autoconnect` (CLI only) joins the strongest known network in range.
-6. Restart iwd (`sudo systemctl restart iwd`): the daemon logs `iwd appeared
+6. `wifi known` lists the same networks as `iwctl known-networks list`,
+   out-of-range ones included. `wifi forget <ssid>` on the connected
+   network disconnects it, it leaves `wifi known`, and connecting again
+   asks for the passphrase. A name saved twice (say, open and psk) is
+   refused with `specify its security`; `--security psk` forgets just that
+   one.
+7. Restart iwd (`sudo systemctl restart iwd`): the daemon logs `iwd appeared
    on the bus; agent registered`, and connecting to an unknown PSK network
    still prompts for the passphrase.
-7. Stop iwd, then start the daemon: it starts, and Wi-Fi shows as radio off.
+8. Stop iwd, then start the daemon: it starts, and Wi-Fi shows as radio off.
    Start iwd: the Wi-Fi state and networks appear without restarting the
    daemon.
 
