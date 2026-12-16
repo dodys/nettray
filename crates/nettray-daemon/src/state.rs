@@ -403,7 +403,9 @@ impl DaemonState {
     /// A check runs shortly after every new Wi-Fi connection and after
     /// networkd reports a change (such as DHCP finishing). While a network
     /// has a portal it is checked again every `recheck`, so the sign-in is
-    /// noticed. A check that cannot run is retried with backoff.
+    /// noticed. A session the portal API says is time-limited is checked
+    /// again when it ends, but never sooner than `recheck`. A check that
+    /// cannot run is retried with backoff.
     pub(crate) async fn spawn_portal_monitor(
         state: &SharedDaemonState,
         timing: PortalTiming,
@@ -487,6 +489,13 @@ impl DaemonState {
                         ProbeResult::Online => {
                             retry = timing.retry;
                             self.set_portal(Some(&ssid), PortalState::None);
+                        }
+                        ProbeResult::OnlineFor(remaining) => {
+                            // The session ends then and the portal returns;
+                            // checking at that moment notices it.
+                            retry = timing.retry;
+                            self.set_portal(Some(&ssid), PortalState::None);
+                            next = Some(now + remaining.max(timing.recheck));
                         }
                         ProbeResult::Captive(url) => {
                             retry = timing.retry;

@@ -1102,3 +1102,69 @@ async fn a_portal_check_that_cannot_run_is_retried() {
     })
     .await;
 }
+
+/// The portal API says the session is time-limited → the network is open
+/// until then, and checked again when it ends, so the returning portal is
+/// noticed without a network change.
+#[tokio::test]
+async fn a_time_limited_session_is_checked_again_when_it_ends() {
+    let portal = FakePortal::new(ProbeResult::OnlineFor(Duration::from_millis(60)));
+    let harness = harness_with_portal(
+        vec![guest_network(false, false)],
+        false,
+        Some(portal.clone()),
+    )
+    .await;
+    let mut receiver = harness.receiver.clone();
+
+    request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    wait_until("the first check", || {
+        portal.checks.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert_eq!(portal_of(&receiver.borrow().state), Some(PortalState::None));
+
+    // The session ends: the portal is back, and the next check sees it.
+    portal.answer(ProbeResult::Captive(
+        "https://portal.test/renew".to_string(),
+    ));
+    wait_for(
+        &mut receiver,
+        "the portal after the session ends",
+        |state| portal_of(state) == Some(captive("https://portal.test/renew")),
+    )
+    .await;
+}
+
+/// A session that is already over is not checked in a tight loop: the
+/// recheck interval is the shortest wait.
+#[tokio::test]
+async fn an_ended_session_is_checked_no_faster_than_the_recheck() {
+    let portal = FakePortal::new(ProbeResult::OnlineFor(Duration::ZERO));
+    let harness = harness_with_portal(
+        vec![guest_network(false, false)],
+        false,
+        Some(portal.clone()),
+    )
+    .await;
+
+    request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    wait_until("the first check", || {
+        portal.checks.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // With a 20 ms recheck, 100 ms leaves room for about five checks.
+    let checks = portal.checks.load(Ordering::SeqCst);
+    assert!((2..=7).contains(&checks), "{checks} checks in 100 ms");
+}
