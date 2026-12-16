@@ -13,10 +13,12 @@ enabled = true
 interfaces = []
 
 [portal]
-# Captive portal detection on Wi-Fi: after connecting, the daemon fetches
-# check_url through the Wi-Fi interface. expected_status means the network
-# is open; anything else means a sign-in page is in the way. The URL must
-# be plain http, since a portal cannot intercept https.
+# Captive portal detection on Wi-Fi: after connecting, the daemon asks the
+# captive portal API the network announces (RFC 8910/8908), if any.
+# Otherwise, or if the API fails, it fetches check_url through the Wi-Fi
+# interface. expected_status means the network is open; anything else
+# means a sign-in page is in the way. The URL must be plain http, since a
+# portal cannot intercept https. enabled = false turns off both.
 enabled = true
 check_url = "http://firefox-portal-detection.com/generate_204"
 expected_status = 204
