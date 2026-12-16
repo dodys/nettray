@@ -7,13 +7,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use nettray_core::types::{PortalState, WifiNetwork, WifiSecurity, WifiState, WifiStatus};
+use nettray_core::types::{
+    KnownWifiNetwork, KnownWifiSecurity, PortalState, WifiNetwork, WifiSecurity, WifiState,
+    WifiStatus,
+};
 use tokio::sync::{Mutex, mpsc};
 use zbus::message::Type;
 use zbus::proxy;
-use zbus::{Connection, DBusError, MatchRule, MessageStream, Optional, OwnedObjectPath};
+use zbus::{
+    Connection, DBusError, MatchRule, MessageStream, Optional, OwnedObjectPath, OwnedVariant,
+};
 
 const IWD_SERVICE: &str = "net.connman.iwd";
+const KNOWN_NETWORK_INTERFACE: &str = "net.connman.iwd.KnownNetwork";
 const IWD_AGENT_PATH: &str = "/nettray/iwd_agent";
 const SCAN_COMPLETE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -45,6 +51,16 @@ trait IwdStation {
     fn connected_network(&self) -> zbus::Result<Optional<OwnedObjectPath>>;
 
     fn disconnect(&self) -> zbus::Result<()>;
+}
+
+#[proxy(
+    interface = "net.connman.iwd.KnownNetwork",
+    default_service = "net.connman.iwd"
+)]
+trait IwdKnownNetwork {
+    /// Deletes the saved network and its settings; disconnects it first if
+    /// it is connected.
+    fn forget(&self) -> zbus::Result<()>;
 }
 
 #[proxy(
@@ -157,6 +173,15 @@ pub trait WifiBackend: Send + Sync {
     /// Connects like iwd autoconnect would: powers the radio on if needed,
     /// scans, then joins the strongest known network in range.
     async fn autoconnect(&self) -> io::Result<WifiStatus>;
+    /// Every network iwd has saved, in range or not.
+    async fn known_networks(&self) -> io::Result<Vec<KnownWifiNetwork>>;
+    /// Forgets the saved network called `name`; `security` picks one when
+    /// the name is saved more than once (see [`choose_known`]).
+    async fn forget(
+        &self,
+        name: &str,
+        security: Option<KnownWifiSecurity>,
+    ) -> io::Result<WifiStatus>;
     async fn spawn_property_monitor(&self, events: mpsc::UnboundedSender<()>) -> io::Result<()>;
 }
 
@@ -295,6 +320,22 @@ impl IwdWifiBackend {
             .first()
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no iwd station is available"))
+    }
+
+    /// The saved networks with their iwd object paths.
+    async fn known_entries(&self) -> io::Result<Vec<(OwnedObjectPath, KnownWifiNetwork)>> {
+        let objects = self.managed_objects().await?;
+        let mut entries = Vec::new();
+        for (path, interfaces) in objects {
+            let Some(properties) = interfaces.get(KNOWN_NETWORK_INTERFACE) else {
+                continue;
+            };
+            match known_from_properties(properties) {
+                Some(network) => entries.push((path, network)),
+                None => log::debug!("skipping iwd known network {path}: unexpected properties"),
+            }
+        }
+        Ok(entries)
     }
 
     async fn read_network(&self, path: OwnedObjectPath, signal: i16) -> io::Result<WifiNetwork> {
@@ -533,6 +574,31 @@ impl WifiBackend for IwdWifiBackend {
         self.status().await
     }
 
+    async fn known_networks(&self) -> io::Result<Vec<KnownWifiNetwork>> {
+        let entries = self.known_entries().await?;
+        Ok(entries.into_iter().map(|(_, network)| network).collect())
+    }
+
+    async fn forget(
+        &self,
+        name: &str,
+        security: Option<KnownWifiSecurity>,
+    ) -> io::Result<WifiStatus> {
+        let entries = self.known_entries().await?;
+        let path = choose_known(&entries, name, security)?;
+        let known = IwdKnownNetworkProxy::builder(&self.connection)
+            .path(path.as_str())
+            .build()
+            .await
+            .map_err(|error| io::Error::other(format!("open iwd known network: {error}")))?;
+        known
+            .forget()
+            .await
+            .map_err(|error| io::Error::other(format!("forget {name}: {error}")))?;
+        log::info!("forgot Wi-Fi network {name}");
+        self.status().await
+    }
+
     async fn autoconnect(&self) -> io::Result<WifiStatus> {
         let status = self.status().await?;
         if matches!(status.state, WifiState::Connected { .. }) {
@@ -716,6 +782,87 @@ fn wifi_state(
         },
         "connecting" | "disconnecting" => WifiState::Connecting,
         _ => WifiState::Disconnected,
+    }
+}
+
+/// A saved network from its `net.connman.iwd.KnownNetwork` properties;
+/// `None` if `Name` or `Type` is missing or the type is not one iwd
+/// documents. `Hidden` defaults to false and `AutoConnect` to true, as in
+/// iwd.
+pub(crate) fn known_from_properties(
+    properties: &HashMap<String, OwnedVariant>,
+) -> Option<KnownWifiNetwork> {
+    let text = |key: &str| {
+        properties
+            .get(key)
+            .and_then(|value| value.downcast_ref::<&str>().ok())
+            .map(str::to_string)
+    };
+    let flag = |key: &str| {
+        properties
+            .get(key)
+            .and_then(|value| value.downcast_ref::<bool>().ok())
+    };
+    let security = match text("Type")?.as_str() {
+        "open" => KnownWifiSecurity::Open,
+        "psk" => KnownWifiSecurity::Psk,
+        "8021x" => KnownWifiSecurity::Wpa8021x,
+        "hotspot" => KnownWifiSecurity::Hotspot,
+        _ => return None,
+    };
+    Some(KnownWifiNetwork {
+        name: text("Name")?,
+        security,
+        hidden: flag("Hidden").unwrap_or(false),
+        autoconnect: flag("AutoConnect").unwrap_or(true),
+        last_connected: text("LastConnectedTime"),
+    })
+}
+
+/// Picks the saved network to forget. Like `iwctl known-networks <name>
+/// forget`, a name saved with more than one security type is ambiguous
+/// unless `security` says which: forgetting deletes the saved passphrase,
+/// so nettray does not guess.
+pub(crate) fn choose_known<'a, T>(
+    entries: &'a [(T, KnownWifiNetwork)],
+    name: &str,
+    security: Option<KnownWifiSecurity>,
+) -> io::Result<&'a T> {
+    let matches: Vec<_> = entries
+        .iter()
+        .filter(|(_, network)| network.name == name)
+        .filter(|(_, network)| security.is_none_or(|security| network.security == security))
+        .collect();
+    match matches.as_slice() {
+        [(handle, _)] => Ok(handle),
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            match security {
+                Some(security) => format!(
+                    "no saved {} Wi-Fi network named {name}",
+                    nettray_core::view::known_security_label(security)
+                ),
+                None => format!("no saved Wi-Fi network named {name}"),
+            },
+        )),
+        several => {
+            let mut types: Vec<_> = several
+                .iter()
+                .map(|(_, network)| network.security)
+                .collect();
+            types.sort();
+            let types: Vec<_> = types
+                .into_iter()
+                .map(nettray_core::view::known_security_label)
+                .collect();
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{name} is saved as {}; specify its security",
+                    types.join(" and ")
+                ),
+            ))
+        }
     }
 }
 
@@ -922,5 +1069,120 @@ mod tests {
         // Both shapes come from a Device that still exists, so a
         // `wifi.power on` request can always reach the radio.
         assert_ne!(unpowered, stationless);
+    }
+
+    fn iwd_properties(entries: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
+        entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect()
+    }
+
+    fn text(value: &str) -> OwnedVariant {
+        OwnedVariant::from(zbus::Str::from(value.to_string()))
+    }
+
+    #[test]
+    fn known_networks_are_read_from_iwd_properties() {
+        let properties = iwd_properties(&[
+            ("Name", text("cafe")),
+            ("Type", text("8021x")),
+            ("Hidden", OwnedVariant::from(true)),
+            ("AutoConnect", OwnedVariant::from(false)),
+            ("LastConnectedTime", text("2026-12-16T10:00:00Z")),
+        ]);
+        assert_eq!(
+            known_from_properties(&properties),
+            Some(KnownWifiNetwork {
+                name: "cafe".to_string(),
+                security: KnownWifiSecurity::Wpa8021x,
+                hidden: true,
+                autoconnect: false,
+                last_connected: Some("2026-12-16T10:00:00Z".to_string()),
+            })
+        );
+
+        // Never connected, and the optional flags left out: iwd's defaults.
+        let properties = iwd_properties(&[("Name", text("home")), ("Type", text("psk"))]);
+        assert_eq!(
+            known_from_properties(&properties),
+            Some(KnownWifiNetwork {
+                name: "home".to_string(),
+                security: KnownWifiSecurity::Psk,
+                hidden: false,
+                autoconnect: true,
+                last_connected: None,
+            })
+        );
+    }
+
+    #[test]
+    fn known_networks_without_a_name_or_a_known_type_are_skipped() {
+        assert_eq!(
+            known_from_properties(&iwd_properties(&[("Type", text("psk"))])),
+            None
+        );
+        assert_eq!(
+            known_from_properties(&iwd_properties(&[("Name", text("x"))])),
+            None
+        );
+        assert_eq!(
+            known_from_properties(&iwd_properties(&[
+                ("Name", text("x")),
+                ("Type", text("wep")),
+            ])),
+            None
+        );
+        assert_eq!(
+            known_from_properties(&iwd_properties(&[
+                ("Name", OwnedVariant::from(7u32)),
+                ("Type", text("open")),
+            ])),
+            None
+        );
+    }
+
+    fn saved(name: &str, security: KnownWifiSecurity) -> KnownWifiNetwork {
+        KnownWifiNetwork {
+            name: name.to_string(),
+            security,
+            hidden: false,
+            autoconnect: true,
+            last_connected: None,
+        }
+    }
+
+    #[test]
+    fn the_network_to_forget_is_picked_by_name_and_security() {
+        let entries = [
+            ("/1", saved("guest", KnownWifiSecurity::Psk)),
+            ("/2", saved("guest", KnownWifiSecurity::Open)),
+            ("/3", saved("home", KnownWifiSecurity::Psk)),
+        ];
+        assert_eq!(*choose_known(&entries, "home", None).unwrap(), "/3");
+        assert_eq!(
+            *choose_known(&entries, "home", Some(KnownWifiSecurity::Psk)).unwrap(),
+            "/3"
+        );
+        assert_eq!(
+            *choose_known(&entries, "guest", Some(KnownWifiSecurity::Open)).unwrap(),
+            "/2"
+        );
+
+        let ambiguous = choose_known(&entries, "guest", None).unwrap_err();
+        assert_eq!(ambiguous.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            ambiguous.to_string(),
+            "guest is saved as open and psk; specify its security"
+        );
+
+        let missing = choose_known(&entries, "Home", None).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert_eq!(missing.to_string(), "no saved Wi-Fi network named Home");
+        let wrong_type = choose_known(&entries, "home", Some(KnownWifiSecurity::Open)).unwrap_err();
+        assert_eq!(
+            wrong_type.to_string(),
+            "no saved open Wi-Fi network named home"
+        );
     }
 }

@@ -9,8 +9,8 @@ use nettray_core::config::Config;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateHub;
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, PortalState, VpnKind, VpnState, WifiState, WifiStatus,
-    WiredState,
+    AirplaneModeState, KnownWifiSecurity, NettrayState, PortalState, VpnKind, VpnState, WifiState,
+    WifiStatus, WiredState,
 };
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -604,6 +604,57 @@ impl DaemonState {
                 let _ops = self.wifi_ops.lock().await;
                 let result = self.wifi.autoconnect().await;
                 self.wifi_reply(req.id, "wifi.autoconnect", result)
+            }
+            "wifi.known" => match self.wifi.known_networks().await {
+                Ok(networks) => json_response(
+                    req.id,
+                    &nettray_core::view::sorted_known_networks(&networks),
+                ),
+                Err(error) => {
+                    log::error!("wifi.known failed: {error}");
+                    Response::error(req.id, ErrorCode::InternalError, error.to_string())
+                }
+            },
+            "wifi.forget" => {
+                let Some(ssid) = req.params.get("ssid").and_then(|v| v.as_str()) else {
+                    return Response::error(
+                        req.id,
+                        ErrorCode::InvalidParams,
+                        "ssid parameter is required".to_string(),
+                    );
+                };
+                let security = match req.params.get("security") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => {
+                        match serde_json::from_value::<KnownWifiSecurity>(value.clone()) {
+                            Ok(security) => Some(security),
+                            Err(_) => {
+                                return Response::error(
+                                    req.id,
+                                    ErrorCode::InvalidParams,
+                                    format!(
+                                        "security must be \"Open\", \"Psk\", \"8021x\" or \"Hotspot\", not {value}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                };
+                log::info!("wifi.forget called with ssid={ssid}");
+                let _ops = self.wifi_ops.lock().await;
+                match self.wifi.forget(ssid, security).await {
+                    // No such saved network, or the name needs its security.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+                        ) =>
+                    {
+                        log::warn!("wifi.forget: {error}");
+                        Response::error(req.id, ErrorCode::InvalidParams, error.to_string())
+                    }
+                    result => self.wifi_reply(req.id, "wifi.forget", result),
+                }
             }
             "vpn.status" => match self.refresh_vpns().await {
                 Ok(vpns) => json_response(req.id, &vpns),

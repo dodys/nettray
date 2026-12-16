@@ -11,15 +11,15 @@ use async_trait::async_trait;
 use nettray_core::ipc::{ErrorCode, Request, Response};
 use nettray_core::state::StateSnapshot;
 use nettray_core::types::{
-    AirplaneModeState, NettrayState, PortalState, WifiNetwork, WifiSecurity, WifiState, WifiStatus,
-    WiredInterface, WiredState,
+    AirplaneModeState, KnownWifiNetwork, KnownWifiSecurity, NettrayState, PortalState, WifiNetwork,
+    WifiSecurity, WifiState, WifiStatus, WiredInterface, WiredState,
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::actions::airplane::AirplaneControl;
 use crate::backends::portal::{PortalProbe, ProbeResult};
 use crate::backends::vpn::{VpnBackend, VpnCredentials, VpnRegistry};
-use crate::backends::wifi_iwd::WifiBackend;
+use crate::backends::wifi_iwd::{WifiBackend, choose_known};
 use crate::backends::wired::WiredControl;
 use crate::prefer_wired::PreferWired;
 use crate::state::{DaemonState, PortalTiming, dispatch};
@@ -40,6 +40,8 @@ struct FakeWifiInner {
     powered: bool,
     networks: Vec<WifiNetwork>,
     connected_ssid: Option<String>,
+    /// Saved networks, in or out of range.
+    saved: Vec<KnownWifiNetwork>,
 }
 
 impl FakeWifi {
@@ -48,6 +50,7 @@ impl FakeWifi {
             powered: true,
             networks,
             connected_ssid: None,
+            saved: Vec::new(),
         }));
         (
             Self {
@@ -57,6 +60,16 @@ impl FakeWifi {
             },
             inner,
         )
+    }
+
+    async fn save(&self, name: &str, security: KnownWifiSecurity) {
+        self.inner.lock().await.saved.push(KnownWifiNetwork {
+            name: name.to_string(),
+            security,
+            hidden: false,
+            autoconnect: true,
+            last_connected: None,
+        });
     }
 
     /// Simulates an iwd D-Bus property change for the daemon's monitor.
@@ -156,6 +169,37 @@ impl WifiBackend for FakeWifi {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no known networks in range"))?
             .clone();
         inner.connected_ssid = Some(target.ssid);
+        Ok(self.render(&inner))
+    }
+
+    async fn known_networks(&self) -> io::Result<Vec<KnownWifiNetwork>> {
+        Ok(self.inner.lock().await.saved.clone())
+    }
+
+    /// Like iwd: the saved entry goes, and a connected network with that
+    /// name is disconnected.
+    async fn forget(
+        &self,
+        name: &str,
+        security: Option<KnownWifiSecurity>,
+    ) -> io::Result<WifiStatus> {
+        let mut inner = self.inner.lock().await;
+        let entries: Vec<(usize, KnownWifiNetwork)> =
+            inner.saved.iter().cloned().enumerate().collect();
+        let index = *choose_known(&entries, name, security)?;
+        inner.saved.remove(index);
+        if !inner.saved.iter().any(|network| network.name == name) {
+            for network in inner
+                .networks
+                .iter_mut()
+                .filter(|network| network.ssid == name)
+            {
+                network.known = false;
+            }
+        }
+        if inner.connected_ssid.as_deref() == Some(name) {
+            inner.connected_ssid = None;
+        }
         Ok(self.render(&inner))
     }
 
@@ -1167,4 +1211,108 @@ async fn an_ended_session_is_checked_no_faster_than_the_recheck() {
     // With a 20 ms recheck, 100 ms leaves room for about five checks.
     let checks = portal.checks.load(Ordering::SeqCst);
     assert!((2..=7).contains(&checks), "{checks} checks in 100 ms");
+}
+
+/// `wifi.known` lists every saved network, sorted by name and security.
+#[tokio::test]
+async fn saved_networks_are_listed_in_order() {
+    let harness = harness(vec![guest_network(true, false)], false).await;
+    harness.wifi.save("work", KnownWifiSecurity::Wpa8021x).await;
+    harness.wifi.save("guest", KnownWifiSecurity::Psk).await;
+    harness.wifi.save("guest", KnownWifiSecurity::Open).await;
+
+    let response = request(&harness, "wifi.known", serde_json::Value::Null).await;
+    let known: Vec<KnownWifiNetwork> =
+        serde_json::from_value(response.result.expect("known result")).unwrap();
+    let order: Vec<_> = known
+        .iter()
+        .map(|network| (network.name.as_str(), network.security))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("guest", KnownWifiSecurity::Open),
+            ("guest", KnownWifiSecurity::Psk),
+            ("work", KnownWifiSecurity::Wpa8021x),
+        ]
+    );
+}
+
+/// Forgetting the connected network disconnects it, and the state says so.
+#[tokio::test]
+async fn forgetting_the_connected_network_disconnects_it() {
+    let harness = harness(vec![guest_network(true, false)], false).await;
+    harness.wifi.save("guest", KnownWifiSecurity::Open).await;
+    let mut receiver = harness.receiver.clone();
+    request(
+        &harness,
+        "wifi.connect",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    wait_for(&mut receiver, "connected", |state| {
+        matches!(state.wifi, WifiState::Connected { .. })
+    })
+    .await;
+
+    let response = request(
+        &harness,
+        "wifi.forget",
+        serde_json::json!({"ssid": "guest"}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let status: WifiStatus =
+        serde_json::from_value(response.result.expect("forget result")).unwrap();
+    assert_eq!(status.state, WifiState::Disconnected);
+    assert!(!status.networks[0].known);
+    wait_for(&mut receiver, "disconnected", |state| {
+        matches!(state.wifi, WifiState::Disconnected)
+    })
+    .await;
+
+    let response = request(&harness, "wifi.known", serde_json::Value::Null).await;
+    assert_eq!(response.result, Some(serde_json::json!([])));
+}
+
+/// A name saved with two security types needs one; unknown names and
+/// security values are invalid parameters, and change nothing.
+#[tokio::test]
+async fn forgetting_needs_an_unambiguous_saved_network() {
+    let harness = harness(vec![], false).await;
+    harness.wifi.save("guest", KnownWifiSecurity::Psk).await;
+    harness.wifi.save("guest", KnownWifiSecurity::Open).await;
+
+    for (params, message) in [
+        (
+            serde_json::json!({"ssid": "guest"}),
+            "guest is saved as open and psk; specify its security",
+        ),
+        (
+            serde_json::json!({"ssid": "nowhere"}),
+            "no saved Wi-Fi network named nowhere",
+        ),
+        (
+            serde_json::json!({"ssid": "guest", "security": "Wep"}),
+            "security must be \"Open\", \"Psk\", \"8021x\" or \"Hotspot\", not \"Wep\"",
+        ),
+        (serde_json::json!({}), "ssid parameter is required"),
+    ] {
+        let response = request(&harness, "wifi.forget", params.clone()).await;
+        let error = response.error.expect("an error");
+        assert_eq!(error.code, ErrorCode::InvalidParams, "{params}");
+        assert_eq!(error.message, message);
+    }
+    assert_eq!(harness.wifi.inner.lock().await.saved.len(), 2);
+
+    let response = request(
+        &harness,
+        "wifi.forget",
+        serde_json::json!({"ssid": "guest", "security": "Psk"}),
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let saved = harness.wifi.inner.lock().await.saved.clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].security, KnownWifiSecurity::Open);
 }
