@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "nettray-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "nettray-core",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "nettray-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "serde",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "nettray-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "defguard_wireguard_rs",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "nettray-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "ksni",
