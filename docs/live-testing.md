@@ -227,19 +227,30 @@ Prerequisite: a WireGuard and an OpenVPN profile with the same name.
 
 ## AUR package
 
-Build the package from a local tarball (the GitHub-URL source needs a
-public repo and a `v<version>` tag):
+Build the package from a tarball of the local `main`. The PKGBUILD as
+shipped downloads the tagged release from GitHub, so building it unchanged
+tests that release, not the local commits. Its checksum is the release
+tarball's, so a local tarball also needs `--skipchecksums`:
 
 ```bash
-mkdir -p /tmp/nettray-aur && cd /tmp/nettray-aur
+rm -rf /tmp/nettray-aur && mkdir -p /tmp/nettray-aur && cd /tmp/nettray-aur
 cp <repo>/packaging/aur/{PKGBUILD,nettray.install} .
 cp <repo>/packaging/config.toml .
-git -C <repo> archive --format=tar.gz --prefix='nettray-0.1.0/' \
-  -o /tmp/nettray-aur/nettray-0.1.0.tar.gz main
-# In PKGBUILD: source=("nettray-0.1.0.tar.gz")
-makepkg -f
-sudo pacman -U nettray-0.1.0-1-x86_64.pkg.tar.zst
+version=$(sed -n 's/^pkgver=//p' PKGBUILD)
+git -C <repo> archive --format=tar.gz --prefix="nettray-$version/" \
+  -o "$PWD/nettray-$version.tar.gz" main
+sed -i "s|^source=.*|source=(\"nettray-$version.tar.gz\")|" PKGBUILD
+grep '^source=' PKGBUILD    # must name the local tarball, not a URL
+makepkg -f --skipchecksums
+sudo pacman -U nettray-$version-*.pkg.tar.zst
 ```
+
+`git archive` reads only the local repository: committed changes are in
+the tarball, uncommitted and untracked files are not. To confirm the build
+has a given change, look for one of its log messages in the binary before
+installing, for example
+`strings pkg/nettray/usr/lib/nettray/nettray-daemon | grep -c 'captive portal'`
+(0 means the change is missing).
 
 1. `nettray` is in `/usr/bin`, the daemon and tray are in
    `/usr/lib/nettray`, and the systemd unit, the autostart entry,
