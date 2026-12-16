@@ -108,9 +108,10 @@ interactive prompts hide input, and `--passphrase-stdin` /
 A fixed menu (stable item order — some SNI hosts mis-render structural menu
 updates): a `Wi-Fi networks` submenu (scan, then the networks with signal
 bars: click one to connect, click the connected one, marked ✓, to
-disconnect), `Open portal…` (enabled while the Wi-Fi network has a captive
-portal; opens its sign-in page with `xdg-open`), a wired lever, per-profile
-VPN levers, an airplane mode lever, and quit. The icon follows pure connectivity (wired >
+disconnect), `Open portal…` (shown only while the Wi-Fi network has a
+captive portal; opens its sign-in page with `xdg-open`), a wired lever, a
+`VPN` submenu of per-profile levers (shown only when there are profiles),
+an airplane mode lever, and quit. The icon follows pure connectivity (wired >
 wireless, with the signal level as lit arcs > offline), adds a lock while a
 VPN is up, and shows airplane mode as an overlay. The icons are drawn in
 code and published as an icon theme, so no system icon theme dependency.
